@@ -26,6 +26,7 @@ Usage:
 """
 
 import argparse
+import bisect
 import contextlib
 import sys
 import json
@@ -51,7 +52,7 @@ _KEYRING_SERVICE = "vcd-shadow-cleaner"
 
 from dataclasses import dataclass, field
 from typing import Optional, List, Set, Tuple, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -93,6 +94,18 @@ WEAK_MATCHES = (MATCH_NAME, MATCH_SUBSTRING)
 USAGE_MAX_CONSUMERS = 5      # consumer names kept per shadow for the tooltip / JSON
 NOT_ASSESSED = "\u2013"      # shown for an active-usage count that was not assessed
 
+# ---- Deployment history (vApp create events in the VCD audit log) ----
+AUDIT_VAPP_CREATE = "com/vmware/vcloud/event/vapp/create"
+AUDIT_SOURCE_REF = "vapp.sourceVmContainer.ref"
+AUDIT_TEMPLATE_TYPE = "com.vmware.vcloud.entity.vapptemplate"
+AUDIT_PAGE_SIZE = 128                        # the audit log's maximum page size
+DAY_MS = 24 * 60 * 60 * 1000
+DEPLOY_CLOCK_SKEW_MS = 60 * 60 * 1000        # read this far past now, in case the VCD clock is ahead
+DEPLOY_MAX_LOOKBACK_DAYS = 90
+DEPLOY_WORKERS = 4                           # parallel one-day windows per VCD
+DEPLOY_DAYS_DEFAULT = 14
+DEPLOY_DAYS_CHOICES = (7, 14, 30, 45, 90)
+
 
 def _sleep(seconds: float) -> None:
     """Indirection so tests can skip real waiting."""
@@ -101,6 +114,37 @@ def _sleep(seconds: float) -> None:
 
 def _monotonic() -> float:
     return time.monotonic()
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_VCD_TIME_RE = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$")
+
+
+def _utc_iso(ms: int) -> str:
+    """Epoch milliseconds -> '2026-12-20T00:00:00.000Z' (the form VCD's timestamp filter takes)."""
+    return (_EPOCH + timedelta(milliseconds=ms)).strftime("%Y-%m-%dT%H:%M:%S.") + f"{ms % 1000:03d}Z"
+
+
+def _local_time(ms: int) -> datetime:
+    return (_EPOCH + timedelta(milliseconds=ms)).astimezone()
+
+
+def _parse_vcd_time(value) -> int:
+    """VCD timestamp -> epoch milliseconds; no zone means UTC. Raises ValueError when unreadable."""
+    m = _VCD_TIME_RE.match(str(value or "").strip())
+    if not m:
+        raise ValueError(f"unreadable timestamp {value!r}")
+    dt = datetime(*(int(g) for g in m.groups()[:6]), tzinfo=timezone.utc)
+    ms = int((dt - _EPOCH) / timedelta(milliseconds=1)) + int(((m.group(7) or "") + "000")[:3])
+    zone = m.group(8)
+    if zone and zone != "Z":
+        offset = int(zone[1:3]) * 60 + int(zone[-2:])
+        ms -= (1 if zone[0] == "+" else -1) * offset * 60 * 1000
+    return ms
 
 
 def normalize_host(host: Optional[str]) -> str:
@@ -147,6 +191,14 @@ class VCDAuthError(VCDError):
 
 class VCDQueryError(VCDError):
     """A VCD request failed: HTTP error, network error, bad response, or incomplete paging."""
+
+
+class AuditLogForbiddenError(VCDQueryError):
+    """The account may not read the audit log (401/403 on its first query)."""
+
+
+class UsageCancelled(Exception):
+    """A usage scan stopped early because its results are no longer wanted."""
 
 
 # Characters that VCD's query filter syntax may interpret. A name containing one is
@@ -541,6 +593,13 @@ class ShadowVM:
     # shared by every shadow of that template there; usage_consumers is a short sample.
     active_usage_count: Optional[int] = None
     usage_consumers: List[str] = field(default_factory=list)
+    # Deployment history (apply_deploy_history), per parent template across the whole VCD.
+    # deploy_count None = not assessed; 0 only after the log was read completely.
+    deploy_count: Optional[int] = None         # vApps created from the template in deploy_days
+    deploy_days: Optional[int] = None          # the N that deploy_count covers
+    last_deployed_ms: Optional[int] = None     # epoch ms; None with a count = none in the log
+    deploy_log_start_ms: Optional[int] = None  # start of the log coverage; None = log has no events
+    deploy_log_days: Optional[int] = None      # whole days the log covers
 
     @property
     def is_weak(self) -> bool:
@@ -656,12 +715,14 @@ class UsageResult:
     assessed: int = 0
     errors: List[dict] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    deploy_histories: dict = field(default_factory=dict)   # server -> DeployHistory
 
     @property
     def complete(self) -> bool:
         return not self.errors
 
     def extend(self, other: "UsageResult") -> None:
+        self.deploy_histories.update(other.deploy_histories)
         self.assessed += other.assessed
         self.errors.extend(other.errors)
         self.warnings.extend(other.warnings)
@@ -701,11 +762,152 @@ def format_group_usage(shadows: List["ShadowVM"]) -> str:
     return str(total) if complete else f"{total}+"
 
 
+@dataclass
+class DeployHistory:
+    """One VCD's vApp creations per source template: only the times are kept, not the events."""
+    server: str
+    as_of_ms: int
+    log_start_ms: Optional[int] = None    # None: the log holds no vApp create event at all
+    events: int = 0                       # unique create events read, whatever their source
+    by_template: dict = field(default_factory=dict)   # template uuid -> sorted creation times (ms)
+
+    @property
+    def log_days(self) -> Optional[int]:
+        """Whole days covered by the log, None when it has no events to tell."""
+        return None if self.log_start_ms is None else (self.as_of_ms - self.log_start_ms) // DAY_MS
+
+    @property
+    def deployments(self) -> int:
+        return sum(len(t) for t in self.by_template.values())
+
+    def covers(self, days: int) -> bool:
+        return self.log_start_ms is not None and self.log_start_ms <= self.as_of_ms - days * DAY_MS
+
+    def count(self, template_uuid: str, days: int) -> int:
+        times = self.by_template.get(template_uuid, ())
+        return len(times) - bisect.bisect_left(times, self.as_of_ms - days * DAY_MS)
+
+    def last(self, template_uuid: str) -> Optional[int]:
+        times = self.by_template.get(template_uuid)
+        return times[-1] if times else None
+
+
+def _deploy_key(shadow: ShadowVM) -> str:
+    """The parent template's uuid from the shadow's own reference; '' when it has none.
+
+    A shadow matched by name only has a guessed template, so it is never assessed.
+    """
+    ref = shadow.parent_ref or (shadow.template_href if shadow.match_strength == MATCH_EXACT else "")
+    m = _UUID_RE.search(ref.lower())
+    return m.group(0) if m else ""
+
+
+def _clear_deploys(shadow: ShadowVM) -> None:
+    shadow.deploy_count = shadow.deploy_days = shadow.last_deployed_ms = None
+    shadow.deploy_log_start_ms = shadow.deploy_log_days = None
+
+
+def clear_usage(shadows: List[ShadowVM]) -> None:
+    """Set every active-usage and deployment-history value back to not assessed."""
+    for s in shadows:
+        s.active_usage_count = None
+        s.usage_consumers = []
+        _clear_deploys(s)
+
+
+def apply_deploy_history(shadows: List[ShadowVM], histories: dict, days: int) -> int:
+    """Fill the shadows' deployment fields for the last `days` days; returns how many were assessed.
+
+    Purely local, so changing `days` never needs another fetch. histories: server -> DeployHistory;
+    shadows of a server without one, or with no parent template reference, become not assessed.
+    """
+    assessed = 0
+    for s in shadows:
+        _clear_deploys(s)
+        history = histories.get(s.vcd_server)
+        key = _deploy_key(s)
+        if history is None or not key:
+            continue
+        s.deploy_count = history.count(key, days)
+        s.deploy_days = days
+        s.last_deployed_ms = history.last(key)
+        s.deploy_log_start_ms = history.log_start_ms
+        s.deploy_log_days = history.log_days
+        assessed += 1
+    return assessed
+
+
+def deploy_coverage_notes(histories: dict, days: int) -> List[str]:
+    """One line per VCD whose audit log does not reach back `days` days."""
+    notes = []
+    for server, h in sorted(histories.items()):
+        if h.log_start_ms is None:
+            notes.append(f"{server}: the audit log holds no vApp creation events, so how far back it "
+                         f"goes is unknown")
+        elif not h.covers(days):
+            notes.append(f"{server}: the audit log goes back only {_days_text(h.log_days)} (to "
+                         f"{_local_time(h.log_start_ms):%Y-%m-%d}), so the deploy counts for the last "
+                         f"{days} days cover only that period")
+    return notes
+
+
+def _days_text(n: int) -> str:
+    return f"{n} day" if n == 1 else f"{n} days"
+
+
+def deploys_header(days: int) -> str:
+    return f"Deploys (last {_days_text(days)})"
+
+
+def _last_deployed_text(assessed: bool, last_ms: Optional[int], log_days: Optional[int]) -> str:
+    if not assessed:
+        return NOT_ASSESSED
+    if last_ms is not None:
+        return f"{_local_time(last_ms):%Y-%m-%d}"
+    return f"> {_days_text(log_days)}" if log_days else "none in log"
+
+
+def format_last_deployed(shadow: ShadowVM) -> str:
+    """Local date, '> 45 days' (the log's coverage) when the log has none, or a dash."""
+    return _last_deployed_text(shadow.deploy_count is not None, shadow.last_deployed_ms,
+                               shadow.deploy_log_days)
+
+
+def group_deploys(shadows: List[ShadowVM]) -> Tuple[str, str, float]:
+    """(deploys text, last-deployed text, last-deployed sort value) for a group of shadows.
+
+    Shadows of one template share its count, so each distinct template counts once. The sort
+    value puts not assessed (-2) before no deployment in the log (-1) before any date.
+    """
+    by_template = {(s.vcd_server, _deploy_key(s)): s for s in shadows if s.deploy_count is not None}
+    if not by_template:
+        return NOT_ASSESSED, NOT_ASSESSED, -2.0
+    total = sum(s.deploy_count for s in by_template.values())
+    missing = any(s.deploy_count is None for s in shadows)
+    times = [s.last_deployed_ms for s in by_template.values() if s.last_deployed_ms is not None]
+    last = max(times) if times else None
+    log_days = next(iter(by_template.values())).deploy_log_days
+    return (f"{total}+" if missing else str(total), _last_deployed_text(True, last, log_days),
+            -1.0 if last is None else float(last))
+
+
 def format_error(err) -> str:
     if isinstance(err, dict):
         prefix = f"[{err['server']}] " if err.get("server") else ""
         return prefix + str(err.get("message", err))
     return str(err)
+
+
+def _vapp_create_template(event: dict) -> Optional[str]:
+    """Source template uuid of a successful vApp creation; None for any other source or status."""
+    if str(event.get("eventStatus") or "").upper() != "SUCCESS":
+        return None
+    props = event.get("additionalProperties")
+    ref = props.get(AUDIT_SOURCE_REF) if isinstance(props, dict) else None
+    if not isinstance(ref, dict) or ref.get("type") != AUDIT_TEMPLATE_TYPE:
+        return None
+    m = _UUID_RE.search(str(ref.get("id") or "").lower().rsplit(":", 1)[-1])
+    return m.group(0) if m else None
 
 
 class VCDClient:
@@ -795,8 +997,9 @@ class VCDClient:
                 stage=stage, target=target, status=resp.status_code,
             )
 
-    def _get_json(self, url: str, *, stage: str, target: str, params=None) -> dict:
-        resp = self._request("GET", url, stage=stage, target=target, params=params)
+    def _get_json(self, url: str, *, stage: str, target: str, params=None,
+                  headers: Optional[dict] = None) -> dict:
+        resp = self._request("GET", url, stage=stage, target=target, params=params, headers=headers)
         self._raise_for_status(resp, stage, target)
         try:
             data = resp.json()
@@ -1258,6 +1461,99 @@ class VCDClient:
         records = self._query_records("virtualCenter", stage="usage vCenters", target="vCenters")
         return {_ref_key(r.get("href")): r.get("name") or "" for r in records if r.get("href")}
 
+    # ---- deployment history (audit log, read-only) ----
+
+    def _vapp_create_page(self, *, page: int, page_size: int, sort: str, target: str,
+                          window: Optional[Tuple[int, int]] = None) -> Tuple[List[dict], int]:
+        """One audit-log page of vApp create events: (events, resultTotal).
+
+        Always filtered by event type: an unfiltered audit-log query can take a minute.
+        """
+        stage = "deployment history"
+        fiql = f"eventType=={AUDIT_VAPP_CREATE}"
+        if window:
+            fiql += f";timestamp=ge={_utc_iso(window[0])};timestamp=lt={_utc_iso(window[1])}"
+        data = self._get_json(
+            self._url("/cloudapi/1.0.0/auditTrail"), stage=stage, target=f"{target} (page {page})",
+            params={"page": page, "pageSize": page_size, sort: "timestamp", "filter": fiql},
+            headers=dict(self._get_headers(), Accept=f"application/json;version={self.api_version}"))
+        values = data.get("values") or []
+        try:
+            total = int(data["resultTotal"])
+        except (KeyError, TypeError, ValueError):
+            total = None
+        if total is None or not isinstance(values, list) or not all(isinstance(v, dict) for v in values):
+            raise VCDQueryError(f"{stage} failed for {target}: unexpected response shape",
+                                stage=stage, target=target)
+        return values, total
+
+    @staticmethod
+    def _vapp_create_time(event: dict, target: str) -> int:
+        try:
+            return _parse_vcd_time(event.get("timestamp"))
+        except ValueError as e:
+            raise VCDQueryError(f"deployment history failed for {target}: {e}",
+                                stage="deployment history", target=target) from e
+
+    def get_oldest_vapp_create_time(self) -> Optional[int]:
+        """Time (epoch ms) of the oldest vApp create event in the audit log; None when it has none."""
+        target = "oldest audit event"
+        try:
+            values, total = self._vapp_create_page(page=1, page_size=1, sort="sortAsc", target=target)
+        except VCDQueryError as e:
+            if e.status in (401, 403):
+                raise AuditLogForbiddenError(str(e), stage=e.stage, target=e.target, status=e.status) from e
+            raise
+        if not values:
+            if total:
+                raise VCDQueryError(f"deployment history failed for {target}: {total} event(s) reported, "
+                                    f"none returned", stage="deployment history", target=target)
+            return None
+        return self._vapp_create_time(values[0], target)
+
+    def get_vapp_creates(self, start_ms: int, end_ms: int,
+                         stopped: Optional[Callable[[], bool]] = None) -> dict:
+        """Every vApp create event with start <= time < end, checked for completeness.
+
+        Returns event id -> (time ms, source template uuid), or -> None for an event that is not
+        a successful creation from a vApp template. The unique events must equal the reported
+        total; events sharing a timestamp may repeat or go missing across pages, so a mismatch
+        is re-read in the other order and the reads are combined before it becomes an error.
+        """
+        target = f"{_utc_iso(start_ms)} to {_utc_iso(end_ms)}"
+        seen: dict = {}
+        total = 0
+        for sort in ("sortAsc", "sortDesc", "sortAsc"):
+            total, rows, page, shrunk = 0, 0, 1, False
+            while True:
+                if stopped and stopped():
+                    raise UsageCancelled()
+                values, page_total = self._vapp_create_page(
+                    page=page, page_size=AUDIT_PAGE_SIZE, sort=sort, target=target,
+                    window=(start_ms, end_ms))
+                if page_total < total:   # old events were purged meanwhile, so the pages shifted
+                    shrunk = True
+                    break
+                total = page_total
+                rows += len(values)
+                for event in values:
+                    key = event.get("eventId") or json.dumps(event, sort_keys=True)
+                    template = _vapp_create_template(event)
+                    seen[key] = (self._vapp_create_time(event, target), template) if template else None
+                if rows >= total or not values:
+                    break
+                page += 1
+                if page > MAX_PAGES:
+                    raise VCDQueryError(f"deployment history failed for {target}: more than {MAX_PAGES} pages",
+                                        stage="deployment history", target=target)
+            if shrunk:
+                seen.clear()
+            elif len(seen) == total:
+                return seen
+            _logger.debug("audit log %s: %d unique of %d events; reading again", target, len(seen), total)
+        raise VCDQueryError(f"deployment history failed for {target}: read {len(seen)} unique events, "
+                            f"VCD reports {total}", stage="deployment history", target=target)
+
     # ---- delete ----
 
     def _task_href_from_response(self, resp) -> str:
@@ -1615,7 +1911,8 @@ def scan_sessions(sessions: list) -> ScanResult:
     return combined
 
 
-def scan_active_usage(client: VCDClient, shadows: List[ShadowVM], vcd_server: str = "") -> UsageResult:
+def scan_active_usage(client: VCDClient, shadows: List[ShadowVM], vcd_server: str = "",
+                      cancel=None) -> UsageResult:
     """Count the VMs that currently use each shadow's parent template. Read-only, informational.
 
     Sets shadow.active_usage_count and shadow.usage_consumers in place. Shadows not assessed
@@ -1630,6 +1927,8 @@ def scan_active_usage(client: VCDClient, shadows: List[ShadowVM], vcd_server: st
         template there shows the same number (it is not per individual shadow);
       - a vApp or vApp template with no appTemplateId cannot be attributed, so counts can be
         low; template-VM consumers share the lineage id but their source link is unverified.
+
+    cancel: a threading.Event; once set, UsageCancelled is raised before the next query.
     """
     result = UsageResult()
     for s in shadows:
@@ -1659,8 +1958,14 @@ def scan_active_usage(client: VCDClient, shadows: List[ShadowVM], vcd_server: st
     if not targets:
         return result
 
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise UsageCancelled()
+
     try:
+        check_cancel()
         templates = client.get_template_lineage()
+        check_cancel()
         vapps = client.get_vapp_lineage()
     except VCDError as e:
         record_error(e)
@@ -1668,6 +1973,7 @@ def scan_active_usage(client: VCDClient, shadows: List[ShadowVM], vcd_server: st
 
     vms_by_ds: dict = {}
     for ds in sorted({s.datastore_name for s, _ in targets}):
+        check_cancel()
         try:
             vms_by_ds[ds] = client.get_vms_on_datastore(ds)
         except VCDError as e:
@@ -1738,21 +2044,157 @@ def scan_active_usage(client: VCDClient, shadows: List[ShadowVM], vcd_server: st
     return result
 
 
-def scan_usage_sessions(sessions: list, shadows: List[ShadowVM]) -> UsageResult:
-    """Run scan_active_usage for each VCD session's shadows, in parallel (GUI multi-VCD).
+def split_windows(start_ms: int, end_ms: int, size_ms: int = DAY_MS) -> List[Tuple[int, int]]:
+    """Consecutive half-open [from, to) windows covering start to end: no gap, no overlap."""
+    return [(a, min(a + size_ms, end_ms)) for a in range(start_ms, end_ms, size_ms)]
 
-    A session's failure is recorded in errors and leaves only its shadows at None.
+
+def read_deploy_history(client: VCDClient, vcd_server: str = "", *,
+                        on_progress: Optional[Callable[[int, int], None]] = None,
+                        cancel=None) -> DeployHistory:
+    """Read a VCD's vApp creations per source template from its audit log. Read-only.
+
+    Starts at the oldest create event in the log (at most DEPLOY_MAX_LOOKBACK_DAYS ago) and
+    reads one-day windows, DEPLOY_WORKERS at a time. on_progress(days done, days total) is
+    called from worker threads. cancel is a threading.Event: once set, no new request starts
+    and UsageCancelled is raised. Any failure raises (AuditLogForbiddenError when the account
+    may not read the audit log, else VCDQueryError); a partial history is never returned.
+
+    Limits: the source is per template across the whole VCD (these events carry no datastore);
+    it reaches back only as far as VCD keeps events; VMs added from a template to an existing
+    vApp are not counted; a tenant login may see only its own organization's events.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    failed = threading.Event()
+
+    def stopped() -> bool:
+        return failed.is_set() or (cancel is not None and cancel.is_set())
+
+    if stopped():
+        raise UsageCancelled()
+    now = _now_ms()
+    history = DeployHistory(server=vcd_server, as_of_ms=now)
+    oldest = client.get_oldest_vapp_create_time()
+    if oldest is None:
+        return history
+    history.log_start_ms = max(oldest, now - DEPLOY_MAX_LOOKBACK_DAYS * DAY_MS)
+    windows = split_windows(history.log_start_ms, now + DEPLOY_CLOCK_SKEW_MS)
+    if not windows:
+        raise VCDQueryError(f"deployment history failed: the oldest event ({_utc_iso(oldest)}) is later than "
+                            f"this computer's clock", stage="deployment history", target="audit log")
+    history.log_start_ms = min(history.log_start_ms, now)
+    if on_progress:
+        on_progress(0, len(windows))
+
+    events: dict = {}
+    error: Optional[Exception] = None
+    with ThreadPoolExecutor(max_workers=DEPLOY_WORKERS) as executor:
+        futures = [executor.submit(client.get_vapp_creates, a, b, stopped) for a, b in windows]
+        for done, future in enumerate(as_completed(futures), 1):
+            try:
+                events.update(future.result())
+            except Exception as e:
+                failed.set()     # windows not started yet stop at once
+                if error is None or isinstance(error, UsageCancelled):
+                    error = e
+                continue
+            if on_progress and error is None:
+                on_progress(done, len(windows))
+    if error is not None:
+        raise error
+
+    history.events = len(events)
+    for item in events.values():
+        if item is not None:
+            history.by_template.setdefault(item[1], []).append(item[0])
+    for times in history.by_template.values():
+        times.sort()
+    return history
+
+
+class _UsageProgress:
+    """Adds up the progress of every VCD's usage scan and reports it as (done, total, text).
+
+    One unit per day of audit log plus one per VCD for its active-VM count. total is 0 (unknown)
+    until every VCD knows its number of days. Thread-safe; reports are in order.
+    """
+
+    def __init__(self, servers: List[str], report: Optional[Callable[[int, int, str], None]]):
+        import threading
+        self._lock = threading.Lock()
+        self._report = report
+        self._days: dict = {s: (0, None) for s in servers}   # server -> (done, total or None)
+        self._reading = list(servers)
+        self._counting = list(servers)
+
+    def days(self, server: str, done: int, total: int) -> None:
+        with self._lock:
+            self._days[server] = (done, total)
+            self._emit()
+
+    def history_done(self, server: str) -> None:
+        with self._lock:
+            total = self._days[server][1] or 0
+            self._days[server] = (total, total)   # also after a failure: nothing more will come
+            self._reading.remove(server)
+            self._emit()
+
+    def active_done(self, server: str) -> None:
+        with self._lock:
+            self._counting.remove(server)
+            self._emit()
+
+    def _emit(self) -> None:
+        if not self._report:
+            return
+        known = all(t is not None for _, t in self._days.values())
+        total = sum(t for _, t in self._days.values()) + len(self._days) if known else 0
+        done = sum(d for d, _ in self._days.values()) + len(self._days) - len(self._counting) if known else 0
+        self._report(done, total, self._text())
+
+    def _text(self) -> str:
+        if self._reading:
+            parts = [(s,) + self._days[s] for s in self._reading]
+            if len(parts) > 3:
+                return (f"Reading deployment history: {len(parts)} VCDs "
+                        f"{sum(d for _, d, _t in parts)}/{sum(t or 0 for *_s, t in parts)} days")
+            return "Reading deployment history: " + ", ".join(
+                f"{s} {d}/{t} days" if t is not None else s for s, d, t in parts)
+        if self._counting:
+            return "Counting active VMs: " + ", ".join(self._counting)
+        return "Usage scan finished"
+
+
+def scan_usage_sessions(sessions: list, shadows: List[ShadowVM], *,
+                        on_progress: Optional[Callable[[int, int, str], None]] = None,
+                        cancel=None) -> UsageResult:
+    """Scan active usage and deployment history for each VCD session's shadows (GUI and CLI).
+
+    All VCDs run in parallel, and so do the two scans of each VCD. They fail independently: a
+    failure is recorded in errors and leaves only its own values at None; no permission to read
+    the audit log is a warning. Active VM counts are set on the shadows; the histories come back
+    in result.deploy_histories, for apply_deploy_history() with the wanted number of days.
+    on_progress(done, total, text) is called from worker threads (total 0 = not known yet).
+    cancel is a threading.Event; a cancelled scan returns an incomplete result.
     """
     from collections import defaultdict
     from concurrent.futures import ThreadPoolExecutor
 
     combined = UsageResult()
+    clear_usage(shadows)
     by_server: dict = defaultdict(list)
     for s in shadows:
         by_server[s.vcd_server].append(s)
-        s.active_usage_count = None
-        s.usage_consumers = []
     clients = {sess["server"]: sess["client"] for sess in sessions}
+
+    def failure(server: str, e: Exception, stage: str) -> dict:
+        err = e.to_dict() if isinstance(e, VCDError) else {
+            "type": type(e).__name__, "stage": stage, "target": server, "http_status": None,
+            "message": "cancelled" if isinstance(e, UsageCancelled) else str(e)}
+        err["server"] = server
+        return err
 
     jobs = []
     for server, group in by_server.items():
@@ -1765,19 +2207,50 @@ def scan_usage_sessions(sessions: list, shadows: List[ShadowVM]) -> UsageResult:
             jobs.append((server, client, group))
     if not jobs:
         return combined
-    with ThreadPoolExecutor(max_workers=len(jobs)) as executor:
-        futures = [(server, executor.submit(scan_active_usage, client, group, server))
-                   for server, client, group in jobs]
-        for server, future in futures:
+    progress = _UsageProgress([server for server, _, _ in jobs], on_progress)
+
+    def active_usage(server, client, group) -> UsageResult:
+        try:
+            return scan_active_usage(client, group, server, cancel=cancel)
+        finally:
+            progress.active_done(server)
+
+    def deploy_history(server, client, group) -> UsageResult:
+        result = UsageResult()
+        try:
+            unlinked = sum(1 for s in group if not _deploy_key(s))
+            if unlinked:
+                result.warnings.append(f"{server}: {unlinked} shadow VM(s) have no parent template reference; "
+                                       f"deployment history not assessed")
+            if unlinked == len(group):
+                return result
+            history = read_deploy_history(client, server, cancel=cancel,
+                                          on_progress=lambda done, total: progress.days(server, done, total))
+            result.deploy_histories[server] = history
+            if history.events and not history.by_template:
+                result.warnings.append(f"{server}: none of the {history.events} vApp creation(s) in the audit "
+                                       f"log names a source template")
+        except AuditLogForbiddenError as e:
+            result.warnings.append(f"{server}: no permission to read the audit log (HTTP {e.status}); "
+                                   f"deployment history not assessed")
+        finally:
+            progress.history_done(server)
+        return result
+
+    with ThreadPoolExecutor(max_workers=2 * len(jobs)) as executor:
+        futures = [(server, stage, executor.submit(fn, server, client, group))
+                   for server, client, group in jobs
+                   for stage, fn in (("usage", active_usage), ("deployment history", deploy_history))]
+        for server, stage, future in futures:
             try:
                 combined.extend(future.result())
             except Exception as e:
-                combined.errors.append({"type": type(e).__name__, "stage": "usage", "target": server,
-                                        "http_status": None, "message": str(e), "server": server})
+                combined.errors.append(failure(server, e, stage))
     return combined
 
 
-def print_shadow_vm_table(shadows: List[ShadowVM], show_usage: bool = False):
+def print_shadow_vm_table(shadows: List[ShadowVM], show_usage: bool = False,
+                          usage_days: int = DEPLOY_DAYS_DEFAULT):
     """Print Shadow VMs in ASCII table format."""
     if not shadows:
         print("\nNo Shadow VMs found matching the criteria.")
@@ -1795,7 +2268,9 @@ def print_shadow_vm_table(shadows: List[ShadowVM], show_usage: bool = False):
         ("Datastore", lambda s: s.datastore_name),
     ]
     if show_usage:
-        cols.append(("Active VMs", lambda s: format_usage(s.active_usage_count)))
+        cols += [("Active VMs", lambda s: format_usage(s.active_usage_count)),
+                 (deploys_header(usage_days), lambda s: format_usage(s.deploy_count)),
+                 ("Last deployed", format_last_deployed)]
     widths = [max(len(title), max(len(str(fn(s) or "")) for s in shadows)) for title, fn in cols]
     total_width = sum(widths) + 3 * len(cols) + 1
 
@@ -1897,7 +2372,42 @@ def _shadow_json(s: ShadowVM) -> dict:
         "ambiguous_with": s.ambiguous_with,
         "active_usage_count": s.active_usage_count,
         "usage_consumers": s.usage_consumers,
+        "deploy_count": s.deploy_count,
+        "deploy_days": s.deploy_days,
+        "last_deployed": None if s.last_deployed_ms is None else _utc_iso(s.last_deployed_ms),
+        "deploy_log_start": None if s.deploy_log_start_ms is None else _utc_iso(s.deploy_log_start_ms),
     }
+
+
+def _usage_days(value: str) -> int:
+    """argparse type for --usage-days."""
+    try:
+        days = int(value)
+    except ValueError:
+        days = 0
+    if not 1 <= days <= DEPLOY_MAX_LOOKBACK_DAYS:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a whole number of days from 1 to {DEPLOY_MAX_LOOKBACK_DAYS}")
+    return days
+
+
+def _stderr_progress() -> Callable[[int, int, str], None]:
+    """Progress printer for the CLI: one rewritten line on a terminal, else a line per 10%."""
+    tty = sys.stderr.isatty()
+    state = {"step": None, "width": 0}
+
+    def report(done: int, total: int, text: str) -> None:
+        finished = bool(total) and done >= total
+        if tty:
+            print("\r" + text.ljust(state["width"]), end="\n" if finished else "", file=sys.stderr, flush=True)
+            state["width"] = len(text)
+            return
+        step = (done * 10 // total) if total else -1
+        if step != state["step"] or finished:
+            state["step"] = step
+            print(text, file=sys.stderr, flush=True)
+
+    return report
 
 
 def _run_migrate_credentials(args, emit_json) -> int:
@@ -2111,14 +2621,19 @@ def run_cli(args):
         scan.warnings[:0] = warnings
         shadows = scan.shadows
 
-        # Opt-in, informational: how many VMs use each shadow's parent template. A failed
-        # query leaves the counts unassessed and follows the incomplete convention (exit 4).
+        # Opt-in, informational: how many VMs use each shadow's parent template, and how often it
+        # was deployed. A failed query leaves its values unassessed and follows the incomplete
+        # convention (exit 4).
+        usage_days = getattr(args, "usage_days", None) or DEPLOY_DAYS_DEFAULT
         check_usage = bool(getattr(args, "check_usage", False))
         usage = None
         if check_usage and scan.complete and shadows:
             with contextlib.redirect_stdout(info):
-                usage = scan_active_usage(client, shadows, vcd_server=args.server)
+                usage = scan_usage_sessions([{"server": args.server, "client": client}], shadows,
+                                            on_progress=_stderr_progress())
+            apply_deploy_history(shadows, usage.deploy_histories, usage_days)
             scan.warnings.extend(usage.warnings)
+            scan.warnings.extend(deploy_coverage_notes(usage.deploy_histories, usage_days))
             scan.errors.extend(usage.errors)
         for w in scan.warnings:
             print(f"WARNING: {w}", file=sys.stderr)
@@ -2143,6 +2658,7 @@ def run_cli(args):
             "errors": scan.errors,
             "warnings": scan.warnings,
             "usage_checked": usage is not None,
+            "usage_days": usage_days if usage is not None else None,
             "counts": scan.counts,
             "count": len(shadows),
             "delete_candidates": len(to_delete),
@@ -2150,7 +2666,7 @@ def run_cli(args):
         }
 
         if not as_json:
-            print_shadow_vm_table(shadows, show_usage=usage is not None)
+            print_shadow_vm_table(shadows, show_usage=usage is not None, usage_days=usage_days)
             c = scan.counts
             print(f"Matches: {c['exact']} exact, {c['weak']} weak (name/substring); "
                   f"{c['other_template']} shadow VM(s) belong to other templates; {c['unmatched']} unmatched")
@@ -2158,7 +2674,7 @@ def run_cli(args):
         if not scan.complete:
             for e in scan.errors:
                 print(f"ERROR: {format_error(e)}", file=sys.stderr)
-            print("ERROR: Scan incomplete (or the active-usage check failed); results may be missing. "
+            print("ERROR: Scan incomplete (or the usage check failed); results may be missing. "
                   "Nothing will be deleted.", file=sys.stderr)
             if as_json:
                 emit_json(payload)
@@ -2281,8 +2797,12 @@ def run_gui(build_only: bool = False):
     COL_ORG = 6
     COL_MATCH = 7
     COL_USAGE = 8
+    COL_DEPLOYS = 9
+    COL_LAST_DEPLOYED = 10
+    USAGE_COLUMNS = (COL_USAGE, COL_DEPLOYS, COL_LAST_DEPLOYED)
+    SORT_ROLE = Qt.ItemDataRole.UserRole + 3     # numeric sort value of a Last deployed group cell
     COLUMN_HEADERS = ["", "Parent Template", "Catalog", "Shadow VMs", "Datastore", "VCD Instance", "Org",
-                      "Match", "Active VMs"]
+                      "Match", "Active VMs", deploys_header(DEPLOY_DAYS_DEFAULT), "Last deployed"]
     FILTERABLE_COLUMNS = {COL_CATALOG, COL_TEMPLATE, COL_DATASTORE, COL_VCD, COL_ORG, COL_MATCH}
 
     class ColumnFilterProxyModel(QSortFilterProxyModel):
@@ -2379,8 +2899,8 @@ def run_gui(build_only: bool = False):
             self.accept()
 
     SORTABLE_COLUMNS = {COL_TEMPLATE, COL_CATALOG, COL_VMNAME, COL_DATASTORE, COL_VCD, COL_ORG, COL_MATCH,
-                        COL_USAGE}
-    NUMERIC_COLUMNS = {COL_VMNAME, COL_USAGE}
+                        *USAGE_COLUMNS}
+    NUMERIC_COLUMNS = {COL_VMNAME, COL_USAGE, COL_DEPLOYS}
 
     class FilterHeaderView(QHeaderView):
         """Header view with a select-all checkbox in col 0, left-click sort, and right-click filters."""
@@ -3242,6 +3762,8 @@ def run_gui(build_only: bool = False):
             event.accept()
 
     class MainWindow(QMainWindow):
+        usage_progress = Signal(int, int, str, int)   # done, total (0 = unknown), text, usage generation
+
         class DeleteWorker(QThread):
             """Deletes shadow VMs, running each VCD instance's sequential loop in parallel.
 
@@ -3389,12 +3911,20 @@ def run_gui(build_only: bool = False):
             self.usage_btn.clicked.connect(self.scan_active_usage_clicked)
             self.usage_btn.setEnabled(False)
             self.usage_btn.setMinimumHeight(35)
+            self._usage_active = False         # a usage scan is running (or stopping)
+            self._usage_shadows: list = []     # the shadows it was started for
+            self._usage_cancel = None          # its threading.Event
+            self._deploy_histories: dict = {}  # server -> DeployHistory of the current results
+            self.usage_progress.connect(self._on_usage_progress)
             self.usage_btn.setToolTip(
                 "Counts the VMs in vApps and vApp templates that use each shadow's parent template "
                 "(informational only; it changes nothing and does not affect cleanup).\n"
                 "The count belongs to the template on that datastore, not to one shadow. vApps with "
                 "no template link in VCD cannot be attributed, and vApp-template consumers cannot be "
-                "confirmed, so counts can be low."
+                "confirmed, so counts can be low.\n"
+                "Also reads each VCD's audit log for how many vApps were created from the template and "
+                "when last, across the whole VCD, for as long as VCD keeps its events (often about 45 "
+                "days). VMs added from a template to an existing vApp are not counted."
             )
             btn_layout.addWidget(self.usage_btn)
 
@@ -3412,7 +3942,18 @@ def run_gui(build_only: bool = False):
 
             self.summary_label = QLabel("No scan performed yet.")
             self.summary_label.setStyleSheet("font-weight: bold; padding: 5px;")
-            results_layout.addWidget(self.summary_label)
+            summary_row = QHBoxLayout()
+            summary_row.addWidget(self.summary_label, 1)
+            summary_row.addWidget(QLabel("Count deploys in the last:"))
+            self.deploy_days_combo = QComboBox()
+            for days in DEPLOY_DAYS_CHOICES:
+                self.deploy_days_combo.addItem(f"{days} days", days)
+            self.deploy_days_combo.setCurrentIndex(DEPLOY_DAYS_CHOICES.index(DEPLOY_DAYS_DEFAULT))
+            self.deploy_days_combo.setToolTip(
+                "The period for the Deploys column. Changing it recounts at once, without another scan.")
+            self.deploy_days_combo.currentIndexChanged.connect(self._on_deploy_days_changed)
+            summary_row.addWidget(self.deploy_days_combo)
+            results_layout.addLayout(summary_row)
 
             # Filter button row
             filter_row = QHBoxLayout()
@@ -3506,7 +4047,8 @@ def run_gui(build_only: bool = False):
             for c in (COL_TEMPLATE, COL_CATALOG, COL_VMNAME, COL_DATASTORE, COL_VCD, COL_ORG):
                 header.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
             header.setSectionResizeMode(COL_MATCH, QHeaderView.ResizeMode.ResizeToContents)
-            header.setSectionResizeMode(COL_USAGE, QHeaderView.ResizeMode.ResizeToContents)
+            for c in USAGE_COLUMNS:
+                header.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
 
             self._tree_model.itemChanged.connect(self._on_item_changed)
 
@@ -3680,6 +4222,10 @@ def run_gui(build_only: bool = False):
                     text = row_items[col].text() if row_items[col] else ""
                     m = re.match(r"\d+", text)   # "5", "5+"; the not-assessed dash sorts lowest
                     return int(m.group(0)) if m else -1
+            elif col == COL_LAST_DEPLOYED:
+                def sort_key(row_items):
+                    value = row_items[col].data(SORT_ROLE) if row_items[col] else None
+                    return -2.0 if value is None else value
             else:
                 def sort_key(row_items):
                     return row_items[col].text().lower() if row_items[col] else ""
@@ -3726,6 +4272,15 @@ def run_gui(build_only: bool = False):
                 path += ".csv"
 
             root_idx = self._tree_model.invisibleRootItem().index()
+            deploy_headers = [deploys_header(self._deploy_days()), "Last deployed", "Deploy log since"]
+
+            def csv_text(text: str) -> str:
+                return "" if text == NOT_ASSESSED else text
+
+            def log_since(shadow) -> str:
+                start = shadow.deploy_log_start_ms if shadow is not None else None
+                return "" if start is None else f"{_local_time(start):%Y-%m-%d}"
+
             rows_written = 0
             try:
                 with open(path, "w", newline="", encoding="utf-8") as f:
@@ -3733,12 +4288,12 @@ def run_gui(build_only: bool = False):
                     if include_shadows:
                         writer.writerow(
                             ["Parent Template", "VM Name", "Catalog", "Datastore",
-                             "VCD Instance", "Org", "Active VMs"]
+                             "VCD Instance", "Org", "Active VMs", *deploy_headers]
                         )
                     else:
                         writer.writerow(
                             ["Parent Template", "Catalog", "Shadow VMs", "Datastore",
-                             "VCD Instance", "Org", "Active VMs"]
+                             "VCD Instance", "Org", "Active VMs", *deploy_headers]
                         )
 
                     for group_row in range(self._tree_model.rowCount()):
@@ -3764,20 +4319,27 @@ def run_gui(build_only: bool = False):
                                     ds = shadow.datastore_name or datastore_name
                                     child_usage = "" if shadow.active_usage_count is None \
                                         else str(shadow.active_usage_count)
+                                    child_deploys = [csv_text(format_usage(shadow.deploy_count)),
+                                                     csv_text(format_last_deployed(shadow)),
+                                                     log_since(shadow)]
                                 else:
                                     tpl_item = grp_chk.child(child_row, COL_TEMPLATE)
                                     vm_name = tpl_item.text().strip() if tpl_item else ""
                                     ds = datastore_name
                                     child_usage = ""
+                                    child_deploys = ["", "", ""]
                                 writer.writerow(
                                     [template_name, vm_name, catalog_name, ds,
-                                     vcd_name, org_name, child_usage]
+                                     vcd_name, org_name, child_usage, *child_deploys]
                                 )
                                 rows_written += 1
                         else:
+                            group_shadows = self._group_shadows(grp_chk)
+                            assessed = next((s for s in group_shadows if s.deploy_count is not None), None)
                             writer.writerow(
                                 [template_name, catalog_name, vm_count, datastore_name,
-                                 vcd_name, org_name, usage_text]
+                                 vcd_name, org_name, usage_text,
+                                 *(csv_text(t) for t in group_deploys(group_shadows)[:2]), log_since(assessed)]
                             )
                             rows_written += 1
             except Exception as e:
@@ -4052,7 +4614,7 @@ def run_gui(build_only: bool = False):
             else:  # a plain list of ShadowVM
                 shadow_vms, scan_result = list(scan_result), ScanResult(shadows=list(scan_result))
             self.shadow_vms = shadow_vms
-            self._usage_gen += 1
+            self._invalidate_usage()
 
             # Clear filters, sort state, and rebuild model
             self._active_filters.clear()
@@ -4139,7 +4701,8 @@ def run_gui(build_only: bool = False):
                 grp_usage.setData(True, IS_GROUP_ROLE)
 
                 self._tree_model.appendRow(
-                    [grp_chk, grp_tpl, grp_cat, grp_vm, grp_ds, grp_vcd, grp_org, grp_match, grp_usage]
+                    [grp_chk, grp_tpl, grp_cat, grp_vm, grp_ds, grp_vcd, grp_org, grp_match, grp_usage,
+                     *self._deploy_items()]
                 )
 
                 # Child rows: VM name (indented) in COL_TEMPLATE; VCD/Org blank (implied by group)
@@ -4192,11 +4755,12 @@ def run_gui(build_only: bool = False):
 
                     grp_chk.appendRow(
                         [chk_item, tpl_item, cat_item, vm_item, ds_item, vcd_item, org_item, match_item,
-                         usage_item]
+                         usage_item, *self._deploy_items()]
                     )
 
             self._tree_model.setHorizontalHeaderLabels(COLUMN_HEADERS)
             self._tree_model.blockSignals(False)
+            self._refresh_usage_cells()
 
             # Collapse all groups by default
             self.results_table.collapseAll()
@@ -4232,8 +4796,23 @@ def run_gui(build_only: bool = False):
 
         # ---- active usage ----
 
+        @staticmethod
+        def _deploy_items() -> list:
+            """Empty Deploys and Last deployed cells; _refresh_usage_cells() fills them."""
+            items = [QStandardItem(NOT_ASSESSED), QStandardItem(NOT_ASSESSED)]
+            for item in items:
+                item.setEditable(False)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            return items
+
+        @staticmethod
+        def _group_shadows(group_item: QStandardItem) -> list:
+            cells = [group_item.child(r, COL_CATALOG) for r in range(group_item.rowCount())]
+            shadows = [cell.data(SHADOW_VM_ROLE) for cell in cells if cell]
+            return [s for s in shadows if s is not None]
+
         def _refresh_usage_cells(self):
-            """Rewrite the Active VMs column from the shadows' counts (group rows: per template)."""
+            """Rewrite the usage columns from the shadows' values (group rows: per template)."""
             model = self._tree_model
             model.blockSignals(True)
             for group_row in range(model.rowCount()):
@@ -4250,14 +4829,69 @@ def run_gui(build_only: bool = False):
                     shadows.append(shadow)
                     usage_cell.setText(format_usage(shadow.active_usage_count))
                     usage_cell.setToolTip(self._usage_tooltip(shadow))
+                    for col, text in ((COL_DEPLOYS, format_usage(shadow.deploy_count)),
+                                      (COL_LAST_DEPLOYED, format_last_deployed(shadow))):
+                        group_item.child(child_row, col).setText(text)
+                        group_item.child(child_row, col).setToolTip(self._deploy_tooltip(shadow))
                 grp_cell = model.item(group_row, COL_USAGE)
                 if grp_cell is not None:
                     grp_cell.setText(format_group_usage(shadows))
                     grp_cell.setToolTip(
                         "VMs in vApps and vApp templates using this template's shadows on this datastore"
                         if any(s.active_usage_count is not None for s in shadows) else "")
+                deploys, last, sort_value = group_deploys(shadows)
+                assessed = next((s for s in shadows if s.deploy_count is not None), None)
+                for col, text in ((COL_DEPLOYS, deploys), (COL_LAST_DEPLOYED, last)):
+                    model.item(group_row, col).setText(text)
+                    model.item(group_row, col).setToolTip(self._deploy_tooltip(assessed, group=True))
+                model.item(group_row, COL_LAST_DEPLOYED).setData(sort_value, SORT_ROLE)
             model.blockSignals(False)
+            self._refresh_deploy_header()
             self.results_table.viewport().update()
+
+        def _deploy_days(self) -> int:
+            return self.deploy_days_combo.currentData()
+
+        def _refresh_deploy_header(self):
+            days = self._deploy_days()
+            tip = (f"vApps created from the parent template in the last {days} days, anywhere in its VCD "
+                   f"(not only this datastore), from the VCD audit log")
+            tip = "\n".join([tip] + deploy_coverage_notes(self._deploy_histories, days))
+            item = self._tree_model.horizontalHeaderItem(COL_DEPLOYS)
+            item.setText(deploys_header(days))
+            item.setToolTip(tip)
+
+        @staticmethod
+        def _deploy_tooltip(shadow: Optional[ShadowVM], group: bool = False) -> str:
+            if shadow is None or shadow.deploy_count is None:
+                return "Not assessed"
+            if group:
+                tip = f"Deployments from this template in the last {shadow.deploy_days} days"
+            else:
+                tip = (f"{shadow.deploy_count} vApp(s) created from this shadow's parent template in the last "
+                       f"{shadow.deploy_days} days")
+            tip += f", anywhere in {shadow.vcd_server} (not only this datastore)"
+            if shadow.last_deployed_ms is not None:
+                tip += f"\nLast deployed: {_local_time(shadow.last_deployed_ms):%Y-%m-%d %H:%M}"
+            if shadow.deploy_log_start_ms is None:
+                return tip + "\nThe audit log holds no vApp creation events; how far back it goes is unknown."
+            if shadow.last_deployed_ms is None:
+                tip += "\nNo deployment in the audit log; an earlier one is possible."
+            tip += (f"\nThe audit log goes back {_days_text(shadow.deploy_log_days)}, to "
+                    f"{_local_time(shadow.deploy_log_start_ms):%Y-%m-%d}.")
+            if shadow.deploy_log_days < shadow.deploy_days:
+                tip += f" The count covers only that period, not {shadow.deploy_days} days."
+            return tip
+
+        def _on_deploy_days_changed(self, _index: int):
+            """Recount for the new period from the histories already read; no request is sent."""
+            days = self._deploy_days()
+            apply_deploy_history(self.shadow_vms, self._deploy_histories, days)
+            self._refresh_usage_cells()
+            if self._sort_col == COL_DEPLOYS:
+                self._sort_groups()
+            for note in deploy_coverage_notes(self._deploy_histories, days):
+                self.log(f"Note: {note}")
 
         @staticmethod
         def _usage_tooltip(shadow: ShadowVM) -> str:
@@ -4272,21 +4906,34 @@ def run_gui(build_only: bool = False):
                     tip += f"\n... and {more} more"
             return tip
 
-        def _reset_usage(self):
-            """Clear every active-usage count, disable the button and invalidate a running scan."""
+        def _invalidate_usage(self):
+            """Drop the histories, and stop a running usage scan: its results will be discarded."""
             self._usage_gen += 1
-            for s in self.shadow_vms:
-                s.active_usage_count = None
-                s.usage_consumers = []
+            self._deploy_histories = {}
+            if self._usage_cancel is not None:
+                self._usage_cancel.set()
+
+        def _reset_usage(self):
+            """Clear every usage value, disable the button and invalidate a running scan."""
+            self._invalidate_usage()
+            clear_usage(self.shadow_vms)
             self.usage_btn.setEnabled(False)
             self._refresh_usage_cells()
 
         def scan_active_usage_clicked(self):
             if not self.shadow_vms or not self.vcd_sessions:
                 return
+            if self._usage_active:      # a discarded scan is still finishing its last request
+                self.statusBar().showMessage("The previous usage scan is still stopping; try again in a moment")
+                return
+            import threading
             shadows = list(self.shadow_vms)
             gen = self._usage_gen
-            self.log(f"Scanning active usage for {len(shadows)} Shadow VM(s)...")
+            self._usage_active = True
+            self._usage_shadows = shadows
+            self._usage_cancel = threading.Event()
+            self._deploy_histories = {}
+            self.log(f"Scanning active usage and deployment history for {len(shadows)} Shadow VM(s)...")
             self.statusBar().showMessage("Scanning active usage...")
             self.usage_btn.setEnabled(False)
             self.scan_btn.setEnabled(False)
@@ -4296,42 +4943,73 @@ def run_gui(build_only: bool = False):
             self.usage_worker = WorkerThread(scan_usage_sessions, list(self.vcd_sessions), shadows)
             self.usage_worker.finished.connect(lambda result, g=gen: self._on_usage_finished(result, g))
             self.usage_worker.error.connect(lambda message, g=gen: self._on_usage_error(message, g))
+            self.usage_worker.kwargs.update(
+                cancel=self._usage_cancel,
+                on_progress=lambda done, total, text, g=gen: self.usage_progress.emit(done, total, text, g))
             self.usage_worker.start()
 
+        def _on_usage_progress(self, done: int, total: int, text: str, gen: int):
+            if gen != self._usage_gen:
+                return
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(done)
+            self.statusBar().showMessage(text)
+
         def _restore_buttons_after_usage(self, current: bool):
+            """current=False: the scan was discarded, so leave a newer scan or delete alone."""
+            self._usage_active = False
+            self._usage_shadows = []
+            for attr in ("scan_worker", "delete_worker"):
+                worker = getattr(self, attr, None)
+                if worker is not None and worker.isRunning():
+                    return
             self.progress_bar.setVisible(False)
             self.scan_btn.setEnabled(bool(self.vcd_sessions))
             self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
-            self.usage_btn.setEnabled(current and len(self.shadow_vms) > 0)
+            if current:
+                self.usage_btn.setEnabled(len(self.shadow_vms) > 0)
+
+        def _discard_usage(self):
+            """A usage scan ended after a reset: clear what it wrote and show nothing of it."""
+            clear_usage(self._usage_shadows)
+            self._refresh_usage_cells()
+            self._restore_buttons_after_usage(False)
 
         def _on_usage_error(self, message: str, gen: int):
-            current = gen == self._usage_gen
-            if not current:
-                self._reset_usage()
-            else:
-                for s in self.shadow_vms:
-                    s.active_usage_count = None
-                    s.usage_consumers = []
-                self._refresh_usage_cells()
-            self._restore_buttons_after_usage(current)
+            if gen != self._usage_gen:
+                self._discard_usage()
+                self.log(f"Discarded usage scan failed: {message}")
+                return
+            clear_usage(self.shadow_vms)
+            self._refresh_usage_cells()
+            self._restore_buttons_after_usage(True)
             self.log(f"Active usage scan failed: {message}")
             self.statusBar().showMessage("Active usage scan failed")
-            if current:
-                QMessageBox.critical(self, "Active Usage Error", f"Failed to scan active usage:\n{message}")
+            QMessageBox.critical(self, "Active Usage Error", f"Failed to scan active usage:\n{message}")
 
         def _on_usage_finished(self, result, gen: int):
             if gen != self._usage_gen:   # shadows were re-scanned, deleted or removed meanwhile
-                self._reset_usage()
-                self._restore_buttons_after_usage(False)
+                self._discard_usage()
                 self.statusBar().showMessage("Active usage results discarded: the results changed")
                 return
+            days = self._deploy_days()
+            self._deploy_histories = result.deploy_histories
+            deploys_assessed = apply_deploy_history(self.shadow_vms, self._deploy_histories, days)
             self._refresh_usage_cells()
+            if self._sort_col in USAGE_COLUMNS:
+                self._sort_groups()
             self._restore_buttons_after_usage(True)
             state = "complete" if result.complete else "INCOMPLETE"
             self.statusBar().showMessage(
                 f"Active usage scan {state}: {result.assessed} of {len(self.shadow_vms)} assessed")
             self.log(f"Active usage scan {state}: {result.assessed} of {len(self.shadow_vms)} "
-                     f"Shadow VM(s) assessed")
+                     f"Shadow VM(s) assessed; deployment history for {deploys_assessed}")
+            for server, h in sorted(self._deploy_histories.items()):
+                if h.log_start_ms is not None:
+                    self.log(f"Deployment history of {server}: {h.deployments} deployment(s) from vApp templates "
+                             f"in {_days_text(h.log_days)}, since {_local_time(h.log_start_ms):%Y-%m-%d}")
+            for note in deploy_coverage_notes(self._deploy_histories, days):
+                self.log(f"Note: {note}")
             for w in result.warnings:
                 self.log(f"Warning: {w}")
             for e in result.errors:
@@ -4498,6 +5176,7 @@ def run_gui(build_only: bool = False):
             QMessageBox.information(self, "Deletion Complete", body)
 
         def closeEvent(self, event):
+            self._invalidate_usage()    # a running usage scan starts no further requests
             # Wait for any running background worker so the app doesn't crash with
             # "QThread: Destroyed while thread is still running".
             for attr in ("scan_worker", "usage_worker", "delete_worker"):
@@ -4631,7 +5310,13 @@ deleted); 5 delete refused (no terminal); 7 some deletes failed or were skipped.
                         help="Also count the VMs in vApps and vApp templates that use each shadow's parent "
                              "template (informational; deletes are unaffected). The count is per parent "
                              "template on the datastore; vApps with no template link cannot be attributed. "
+                             "Also shows how many vApps were created from the template in the last "
+                             "--usage-days days, and when last, across the whole VCD, from its audit log. "
                              "A failed usage query exits 4 like an incomplete scan.")
+    parser.add_argument("--usage-days", type=_usage_days, default=DEPLOY_DAYS_DEFAULT, metavar="N",
+                        help=f"With --check-usage: count deployments in the last N days (1-"
+                             f"{DEPLOY_MAX_LOOKBACK_DAYS}, default {DEPLOY_DAYS_DEFAULT}). VCD keeps audit "
+                             f"events for a limited time (often about 45 days); a shorter log is reported.")
     parser.add_argument("--json", action="store_true",
                         help="Print results as JSON on stdout (progress goes to stderr); for scripts and AI agents")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug output during the scan")

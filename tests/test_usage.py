@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from helpers import ORG_A, S, T, Resp, make_client, paged
+from helpers import AUDIT, ORG_A, S, T, Resp, audit_log, make_client, paged
 
 U = "{n}{n}{n}{n}{n}{n}{n}{n}-{n}{n}{n}{n}-{n}{n}{n}{n}-{n}{n}{n}{n}-" + "{n}" * 12
 
@@ -59,6 +59,7 @@ def usage_routes(templates, vapps, vms, vcs=None, **over):
         "adminVM": paged(vms),
         "virtualCenter": paged(vcs if vcs is not None else [
             {"name": "vc1", "href": VC + VC_A}, {"name": "vc2", "href": VC + VC_B}]),
+        AUDIT: audit_log([]),
     }
     r.update(over)
     return r
@@ -318,6 +319,7 @@ def test_cli_text_table_has_active_vms_column(run_main):
     header = next(line for line in out.splitlines() if "Shadow VM Name" in line)
     assert "Active VMs" in header
     row = next(line for line in out.splitlines() if line.startswith("| web-0"))
-    assert row.split("|")[-2].strip() == "1"
+    cells = dict(zip([c.strip() for c in header.split("|")], [c.strip() for c in row.split("|")]))
+    assert cells["Active VMs"] == "1"
     rc, out, err, s = run_main(CLI_BASE[:-1], cli_routes())
     assert "Active VMs" not in out

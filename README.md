@@ -19,6 +19,7 @@ A Python application for managing Shadow VMs in VMware Cloud Director. This tool
 * **Authentication:** Supports API token and username/password authentication to VCD.
 * **Tenant Support:** Ability to specify a tenant or use the system tenant (provider).
 * **Catalog and Datastore Filtering:** Scan for Shadow VMs within a specific catalog and on a particular datastore.
+* **Deployment History (informational):** **Scan for Active Usage** (GUI) or `--check-usage` (CLI) also fills **Deploys (last N days)** and **Last deployed**: how many vApps were created from each Shadow VM's parent template, and when last, from the VCD audit log. Pick N next to the results summary (7, 14, 30, 45 or 90 days; default 14); the GUI recounts at once, without another scan. In the CLI, use `--usage-days N` (1-90). All connected VCDs are read in parallel, with a progress bar. See [Deployment history limits](#deployment-history-limits).
 * **Active Usage (informational):** After a scan, **Scan for Active Usage** (GUI) or `--check-usage` (CLI) counts the VMs in vApps and vApp templates that use each Shadow VM's parent template, in an **Active VMs** column. It changes nothing and does not affect cleanup. The count belongs to the parent template on that datastore (every Shadow VM of that template there shows the same number), and a dash means not assessed. VCD links a vApp to its template only through the `appTemplateId` field, so vApps without it cannot be attributed and counts can be low; vApp-template consumers are matched the same way and are unverified.
 * **Dry Run:** Preview deletion operations without making actual changes.
 * **SSL Verification Control:** Option to skip SSL verification for lab or development environments.
@@ -72,7 +73,7 @@ Use the `--cli` flag along with the required arguments. Connection details can c
 ```bash
 python vcd_shadow_cleaner.py --cli --server <vcd_host> --token <api_token> \
     --tenant <tenant_name> --catalog <catalog_name> --datastore <datastore_name> \
-    [--dry-run] [--include-weak] [--check-usage] [--json] [--skip-ssl-verify]
+    [--dry-run] [--include-weak] [--check-usage [--usage-days N]] [--json] [--skip-ssl-verify]
 ```
 
 > [!IMPORTANT]
@@ -147,6 +148,14 @@ It backs up `servers.json` to `servers.json.bak-<UTC timestamp>` (mode 0600), wr
     ```
 
 Multiple catalogs or datastores can be scanned in one run by passing comma-separated names to `--catalog` / `--datastore`. Names are resolved against the discovered catalogs (in `--tenant`'s org, when given) and datastores, so results stay scoped to that org and vCenter. During deletion the CLI pauses 3 seconds between VMs (same rate limiting as the GUI).
+
+### Deployment history limits
+
+* The count is per template **across the whole VCD**, not per datastore: these events carry no datastore. Every Shadow VM of a template shows the same number, and the group row shows it once.
+* It reaches back only as far as VCD keeps its events (configurable per VCD, often about 45 days; the tool reads at most 90). When that is shorter than N, the log and the column tooltip say so. **Last deployed** then shows, for example, `> 45 days`: none in the 45 days the log covers, which does not mean never. `none in log` means the log holds no vApp creation at all.
+* VMs added from a template to an existing vApp are not counted; only vApp creations are.
+* A tenant login probably sees only its own organization's events, so its counts can be low.
+* A dash (empty in CSV, `null` in JSON) means not assessed: the audit log could not be read, or the Shadow VM has no parent template reference (matched by name only). An account without permission to read the audit log gets a warning; any other failure makes the result incomplete (CLI exit 4).
 
 ### Tests
 

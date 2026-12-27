@@ -208,14 +208,14 @@ def test_csv_exports_include_active_vms(vsc, app, good_client, tmp_path, monkeyp
     monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
     w._export_csv(include_shadows=True)
     rows = list(csv.reader(open(out, encoding="utf-8")))
-    assert rows[0][-1] == "Active VMs"
-    assert {r[1]: r[-1] for r in rows[1:]} == {"web-1": "2", "web-2": "2", "db-1": "1"}
+    col = rows[0].index("Active VMs")
+    assert {r[1]: r[col] for r in rows[1:]} == {"web-1": "2", "web-2": "2", "db-1": "1"}
     w._export_csv(include_shadows=False)
     rows = list(csv.reader(open(out, encoding="utf-8")))
-    assert rows[0][-1] == "Active VMs" and {r[0]: r[-1] for r in rows[1:]} == {"web": "2", "db": "1"}
+    assert rows[0].index("Active VMs") == col and {r[0]: r[col] for r in rows[1:]} == {"web": "2", "db": "1"}
     # not assessed: empty cell, never 0
     w._reset_usage()
     w._export_csv(include_shadows=True)
     rows = list(csv.reader(open(out, encoding="utf-8")))
-    assert {r[-1] for r in rows[1:]} == {""}
+    assert {r[col] for r in rows[1:]} == {""}
     w.close()
