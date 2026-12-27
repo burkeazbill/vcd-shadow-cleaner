@@ -21,6 +21,7 @@ A Python application for managing Shadow VMs in VMware Cloud Director. This tool
 * **Catalog and Datastore Filtering:** Scan for Shadow VMs within a specific catalog and on a particular datastore.
 * **Deployment History (informational):** **Scan for Active Usage** (GUI) or `--check-usage` (CLI) also fills **Deploys (last N days)** and **Last deployed**: how many vApps were created from each Shadow VM's parent template, and when last, from the VCD audit log. Pick N next to the results summary (7, 14, 30, 45 or 90 days; default 14); the GUI recounts at once, without another scan. In the CLI, use `--usage-days N` (1-90). All connected VCDs are read in parallel, with a progress bar. See [Deployment history limits](#deployment-history-limits).
 * **Active Usage (informational):** After a scan, **Scan for Active Usage** (GUI) or `--check-usage` (CLI) counts the VMs in vApps and vApp templates that use each Shadow VM's parent template, in an **Active VMs** column. It changes nothing and does not affect cleanup. The count belongs to the parent template on that datastore (every Shadow VM of that template there shows the same number), and a dash means not assessed. VCD links a vApp to its template only through the `appTemplateId` field, so vApps without it cannot be attributed and counts can be low; vApp-template consumers are matched the same way and are unverified.
+* **Server Groups (GUI):** Save the connected VCD instances, with their tenant, catalog and datastore selections, as a named group, and later connect them all at once with their stored credentials.
 * **Dry Run:** Preview deletion operations without making actual changes.
 * **SSL Verification Control:** Option to skip SSL verification for lab or development environments.
 * **Application Icon:** A custom SVG icon for better visual identification.
@@ -65,6 +66,16 @@ python vcd_shadow_cleaner.py
 ```
 
 The GUI will launch, allowing you to enter your VCD server details, authenticate, and then scan and clean up Shadow VMs.
+
+#### Server groups
+
+A group connects several saved servers at once and restores each one's tenant, catalog and datastore selection, ready to scan.
+
+1. Connect each instance from a **saved server**: pick it under *Saved Server* in the *Add VCD Instance* dialog, or enter new details and click **Save Connection** before **OK**.
+2. Choose **Server Groups > Save as Group…** and enter a name. Entering an existing group's name replaces that group (after a confirmation); that is how a group is updated.
+3. Later, choose **Server Groups > Connect "name"**. **Server Groups > Manage Groups…** renames and deletes groups.
+
+All servers connect in parallel, with no password prompts. Each login is tried once, so an outdated stored password cannot use up several attempts towards an account lockout. A server that is already connected (same host and tenant) is skipped, and one that fails does not stop the others. Saved catalogs and datastores are found again by id, or else by name within the same tenant or vCenter. Anything missing is reported, and a server left with no catalog or no datastore is not added; the selection is never widened. Groups are stored in `~/.vcd-shadow-cleaner/server_groups.json` (mode 0600), which never contains credentials. A damaged file is reported and left unchanged.
 
 ### CLI Mode
 

@@ -33,12 +33,13 @@ import json
 import logging
 import re
 import tempfile
+import threading
 import urllib3
 import os
 import time
 import uuid
 import base64
-from urllib.parse import quote, urlencode, urljoin
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 try:
     import keyring
@@ -290,23 +291,29 @@ def _load_saved_servers() -> list:
         return []
 
 
-def _persist_saved_servers(servers: list) -> None:
-    """Write servers.json atomically (temp file + rename) with mode 0600."""
+def _write_json_private(path: str, data) -> None:
+    """Write a JSON file in the config directory atomically (temp file + rename) with mode 0600."""
     os.makedirs(_CONFIG_DIR, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=_CONFIG_DIR, prefix=".servers.", suffix=".tmp")
+    prefix = f".{os.path.splitext(os.path.basename(path))[0]}."
+    fd, tmp_path = tempfile.mkstemp(dir=_CONFIG_DIR, prefix=prefix, suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(servers, f, indent=2)
+            json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, _SERVERS_FILE)
+        os.replace(tmp_path, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
         raise
     with contextlib.suppress(OSError):
-        os.chmod(_SERVERS_FILE, 0o600)
+        os.chmod(path, 0o600)
+
+
+def _persist_saved_servers(servers: list) -> None:
+    """Write servers.json atomically with mode 0600."""
+    _write_json_private(_SERVERS_FILE, servers)
 
 
 def _base64_warning_text() -> str:
@@ -562,6 +569,174 @@ def _find_saved_server(name_or_id: str) -> Optional[dict]:
         if normalize_host(s.get("server", "")).lower() == host_needle:
             return s
     return None
+
+
+# ---- server groups ----
+#
+# A group remembers saved-server ids plus each one's org, catalog and datastore selection, so
+# the GUI can connect them all at once. Credentials stay with the saved servers.
+
+# The only fields kept from a discovered catalog/datastore (enough to find it again).
+_GROUP_CATALOG_FIELDS = ("name", "href", "id", "org", "orgName")
+_GROUP_DATASTORE_FIELDS = ("name", "href", "id", "vc", "vcName")
+
+
+class ServerGroupsError(Exception):
+    """server_groups.json cannot be read or used; it is left as it is."""
+
+
+class ServerGroupExistsError(Exception):
+    """Another group already has this name (names are compared case-insensitively)."""
+
+
+def _server_groups_file() -> str:
+    return os.path.join(_CONFIG_DIR, "server_groups.json")
+
+
+def _valid_server_group(group) -> bool:
+    if not (isinstance(group, dict) and isinstance(group.get("id"), str) and group["id"]
+            and isinstance(group.get("name"), str) and isinstance(group.get("members"), list)):
+        return False
+    for m in group["members"]:
+        if not (isinstance(m, dict) and isinstance(m.get("saved_server_id"), str)
+                and isinstance(m.get("org"), str)):
+            return False
+        for kind in ("catalogs", "datastores"):
+            if not (isinstance(m.get(kind), list) and all(isinstance(i, dict) for i in m[kind])):
+                return False
+    return True
+
+
+def load_server_groups() -> list:
+    """Return the saved server groups; a missing file means none.
+
+    Raises ServerGroupsError when the file cannot be read or is not a valid group list. Every
+    change below loads first, so a damaged file is reported and never overwritten.
+    """
+    path = _server_groups_file()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            groups = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError) as e:
+        raise ServerGroupsError(f"Cannot read {path}: {e}. Fix or remove the file; "
+                                f"it has not been changed.") from e
+    if not (isinstance(groups, list) and all(_valid_server_group(g) for g in groups)):
+        raise ServerGroupsError(f"{path} is not a valid server group file. Fix or remove it; "
+                                f"it has not been changed.")
+    return groups
+
+
+def find_server_group(groups: list, name: str) -> Optional[dict]:
+    needle = name.strip().casefold()
+    return next((g for g in groups if g["name"].strip().casefold() == needle), None)
+
+
+def save_server_group(name: str, members: list, overwrite: bool = False) -> dict:
+    """Create a group, or replace the one with this name when overwrite is True (its id is kept)."""
+    name = name.strip()
+    if not name:
+        raise ValueError("A group name is required.")
+    if not members:
+        raise ValueError("A group needs at least one server.")
+    groups = load_server_groups()
+    existing = find_server_group(groups, name)
+    if existing is not None and not overwrite:
+        raise ServerGroupExistsError(f"A group named '{existing['name']}' already exists.")
+    group = {
+        "id": existing["id"] if existing else str(uuid.uuid4()),
+        "name": name,
+        "members": [{
+            "saved_server_id": m["saved_server_id"],
+            "org": m["org"],
+            "catalogs": [{k: c.get(k) or "" for k in _GROUP_CATALOG_FIELDS} for c in m["catalogs"]],
+            "datastores": [{k: d.get(k) or "" for k in _GROUP_DATASTORE_FIELDS} for d in m["datastores"]],
+        } for m in members],
+    }
+    if existing is not None:
+        groups[groups.index(existing)] = group
+    else:
+        groups.append(group)
+    _write_json_private(_server_groups_file(), groups)
+    return group
+
+
+def rename_server_group(group_id: str, new_name: str) -> None:
+    new_name = new_name.strip()
+    if not new_name:
+        raise ValueError("A group name is required.")
+    groups = load_server_groups()
+    group = next((g for g in groups if g["id"] == group_id), None)
+    if group is None:
+        raise ServerGroupsError("The group no longer exists.")
+    clash = find_server_group([g for g in groups if g is not group], new_name)
+    if clash is not None:
+        raise ServerGroupExistsError(f"A group named '{clash['name']}' already exists.")
+    group["name"] = new_name
+    _write_json_private(_server_groups_file(), groups)
+
+
+def delete_server_group(group_id: str) -> None:
+    groups = load_server_groups()
+    _write_json_private(_server_groups_file(), [g for g in groups if g["id"] != group_id])
+
+
+def profile_matches_connection(profile: Optional[dict], conn: dict, stored_token: str = "") -> bool:
+    """True when a connection's server, auth type and username (or token) are the profile's.
+
+    conn: {"server", "auth_type", "username", "token"}. A different stored token means a
+    different login; with no stored token there is nothing to compare.
+    """
+    if not profile:
+        return False
+    if normalize_host(profile.get("server", "")).lower() != normalize_host(conn["server"]).lower():
+        return False
+    auth_type = "token" if profile.get("auth_type") == "token" else "password"
+    if auth_type != conn["auth_type"]:
+        return False
+    if auth_type == "token":
+        return not stored_token or stored_token.strip() == conn["token"]
+    return (profile.get("username") or "").strip() == conn["username"]
+
+
+def _session_label(server: str, org: str) -> str:
+    return f"{server} / {org}"
+
+
+def group_members_from_sessions(sessions: list, profiles: list) -> Tuple[list, List[str]]:
+    """Turn connected GUI sessions into group members.
+
+    Returns (members, labels of sessions that have no matching saved server profile).
+    """
+    by_id = {p.get("id"): p for p in profiles}
+    members, unsaved = [], []
+    for s in sessions:
+        sid = s.get("saved_server_id")
+        profile = by_id.get(sid) if sid else None
+        if profile is None or (normalize_host(profile.get("server", "")).lower()
+                               != normalize_host(s["server"]).lower()):
+            unsaved.append(_session_label(s["server"], s["org"]))
+            continue
+        members.append({"saved_server_id": sid, "org": s["org"],
+                        "catalogs": s["catalogs"], "datastores": s["datastores"]})
+    return members, unsaved
+
+
+def group_member_label(member: dict, profile: Optional[dict]) -> str:
+    """'server / org' for a member; a deleted profile's host comes from the saved hrefs."""
+    server = normalize_host(profile.get("server", "")) if profile else ""
+    if not server:
+        hrefs = (i.get("href") for i in member["catalogs"] + member["datastores"])
+        server = next((h for h in (_href_host(x) for x in hrefs) if h), "unknown server")
+    return _session_label(server, member["org"])
+
+
+def _href_host(href) -> str:
+    try:
+        return urlsplit(str(href or "")).netloc
+    except ValueError:
+        return ""
 
 
 @dataclass
@@ -1102,24 +1277,30 @@ class VCDClient:
         self.current_org = org
         return True
 
-    def authenticate_with_credentials(self, username: str, password: str, org: str = "system") -> bool:
+    def authenticate_with_credentials(self, username: str, password: str, org: str = "system",
+                                      single_attempt: bool = False) -> bool:
         """
         Authenticate to VCD using username and password.
 
         Tries CloudAPI sessions (VCD 10.x+), then legacy /api/sessions. Returns True on
         success; raises VCDAuthError if both fail, VCDQueryError on network errors.
+        single_attempt sends the password to the legacy endpoint only when CloudAPI is absent
+        on the server, so a wrong password counts once towards an account lockout, not twice.
         """
         try:
             return self._authenticate_cloudapi(username, password, org)
         except VCDAuthError as cloud_err:
             cloud = cloud_err
+        hint = {401: " (check the username and password)",
+                403: " (the account lacks permission or is locked)"}.get(cloud.status, "")
+        if single_attempt and cloud.status not in (404, 405, 406, 501):
+            raise VCDAuthError(f"Login failed: {cloud}{hint}", stage="auth", target="credentials",
+                               status=cloud.status)
         try:
             return self._authenticate_legacy(username, password, org)
         except VCDAuthError as legacy_err:
             legacy = legacy_err
         status = cloud.status if cloud.status is not None else legacy.status
-        hint = {401: " (check the username and password)",
-                403: " (the account lacks permission or is locked)"}.get(cloud.status, "")
         if legacy.not_supported:
             msg = (f"Login failed: {cloud}{hint}. "
                    "Legacy /api/sessions is not available on this server.")
@@ -2249,6 +2430,220 @@ def scan_usage_sessions(sessions: list, shadows: List[ShadowVM], *,
     return combined
 
 
+GROUP_CONNECTED = "connected"
+GROUP_SKIPPED = "skipped"      # already connected
+GROUP_FAILED = "failed"
+
+
+@dataclass
+class GroupMemberResult:
+    """What happened to one member of a group connect."""
+    label: str
+    status: str
+    message: str = ""
+    session: Optional[dict] = None                      # set only when connected
+    missing: List[str] = field(default_factory=list)    # saved selections not restored
+    notes: List[str] = field(default_factory=list)
+
+
+@dataclass
+class GroupMemberJob:
+    """One member ready to connect, or already decided (result set) without contacting it."""
+    label: str
+    member: dict
+    profile: Optional[dict] = None
+    credential: str = field(default="", repr=False)
+    result: Optional[GroupMemberResult] = None
+
+
+class _GroupLogin:
+    """Shared by members that use the same login: they sign in one at a time, and once VCD
+    rejects it the others don't send it again (each rejection counts towards a lockout)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rejected = False
+
+
+def match_selection(stored: List[dict], available: List[dict], kind: str) -> Tuple[List[dict], List[str], List[str]]:
+    """Find each stored catalog/datastore among those the server returned now.
+
+    kind is "catalog" or "datastore". Returns (matched, missing, notes); matched holds the
+    server's current entries. An href/id match wins; otherwise the name must match within the
+    same org (catalog) or vCenter (datastore), and must be unique there. Anything else is
+    missing, so the result is never more than what was stored.
+    """
+    if kind == "catalog":
+        scope, scope_name = (("org", "org"), ("orgName", "orgName")), "orgName"
+    else:
+        scope, scope_name = (("vc", "vc"), ("vcName", "vcName")), "vcName"
+
+    def refs(item):
+        return {_ref_key(item.get(k)) for k in ("href", "id")} - {""}
+
+    matched, missing, notes, used = [], [], [], set()
+    for want in stored:
+        where = want.get(scope_name) or ""
+        label = f"{kind} '{want.get('name') or '?'}'" + (f" ({where})" if where else "")
+        want_refs = refs(want)
+        hits = [i for i, a in enumerate(available) if want_refs & refs(a)][:1]
+        if not hits and want.get("name"):
+            hits = [i for i, a in enumerate(available)
+                    if a.get("name") == want["name"] and _scope_check(a, want, scope)]
+            if len(hits) == 1:
+                notes.append(f"{label} was matched by name (its id changed)")
+        if not hits:
+            missing.append(f"{label} was not found")
+        elif len(hits) > 1:
+            missing.append(f"{label} matches {len(hits)} entries by name")
+        elif hits[0] not in used:
+            used.add(hits[0])
+            matched.append(available[hits[0]])
+    return matched, missing, notes
+
+
+def plan_group_connect(group: dict, profiles: list, sessions: list,
+                       get_credential: Callable[[str], str]) -> List[GroupMemberJob]:
+    """Decide what to do with each member, reading credentials; contacts no server.
+
+    Members that are already connected, or have no profile or credential, get a result here.
+    """
+    by_id = {p.get("id"): p for p in profiles}
+    connected = {(normalize_host(s["server"]).lower(), s["org"].lower()) for s in sessions}
+    jobs = []
+    for member in group["members"]:
+        profile = by_id.get(member["saved_server_id"])
+        job = GroupMemberJob(group_member_label(member, profile), member, profile)
+        jobs.append(job)
+        if profile is None:
+            job.result = GroupMemberResult(job.label, GROUP_FAILED, "its saved server no longer exists")
+            continue
+        host = normalize_host(profile.get("server", ""))
+        if (host.lower(), member["org"].lower()) in connected:
+            job.result = GroupMemberResult(job.label, GROUP_SKIPPED,
+                                           "already connected; its current selection was kept")
+            continue
+        if not host:
+            job.result = GroupMemberResult(job.label, GROUP_FAILED, "its saved server has no address")
+            continue
+        if profile.get("auth_type") != "token" and not (profile.get("username") or "").strip():
+            job.result = GroupMemberResult(job.label, GROUP_FAILED, "its saved server has no username")
+            continue
+        job.credential = get_credential(member["saved_server_id"])
+        if not job.credential:
+            job.result = GroupMemberResult(job.label, GROUP_FAILED,
+                                           "no stored credential for its saved server")
+    return jobs
+
+
+def _connect_group_member(job: GroupMemberJob, login: _GroupLogin,
+                          cancel: Optional[threading.Event]) -> GroupMemberResult:
+    """Log in (once), switch to the member's org and restore its selection. Never raises."""
+    profile, member, org = job.profile, job.member, job.member["org"] or "system"
+    client = None
+    session = None
+
+    def check_cancelled():
+        if cancel is not None and cancel.is_set():
+            raise VCDError("cancelled")
+
+    def failed(message, **kw):
+        return GroupMemberResult(job.label, GROUP_FAILED, message, **kw)
+
+    try:
+        client = VCDClient(profile["server"], verify_ssl=not profile.get("skip_ssl_verify", True))
+        with login.lock:
+            check_cancelled()
+            if login.rejected:
+                return failed("not attempted: the same login was just rejected for another server in the group")
+            try:
+                # Like the Add VCD Instance dialog: log in as provider, then select the org.
+                if profile.get("auth_type") == "token":
+                    client.authenticate_with_token(job.credential.strip(), "system")
+                else:
+                    client.authenticate_with_credentials(profile["username"].strip(), job.credential,
+                                                         "system", single_attempt=True)
+            except VCDAuthError:
+                login.rejected = True
+                raise
+        if org.lower() != "system":
+            check_cancelled()
+            if not any((o.get("name") or "").lower() == org.lower() for o in client.get_organizations()):
+                return failed(f"organization '{org}' was not found")
+        client.switch_to_org(org)
+        check_cancelled()
+        catalogs, missing, notes = match_selection(member["catalogs"], client.get_catalogs(org), "catalog")
+        check_cancelled()
+        datastores, ds_missing, ds_notes = match_selection(member["datastores"], client.get_datastores(),
+                                                           "datastore")
+        missing += ds_missing
+        notes += ds_notes
+        none = [k for k, found in (("catalogs", catalogs), ("datastores", datastores)) if not found]
+        if none:
+            return failed(f"none of its saved {' or '.join(none)} could be restored", missing=missing)
+        session = {"server": client.host, "org": org, "client": client, "catalogs": catalogs,
+                   "datastores": datastores, "saved_server_id": member["saved_server_id"]}
+        return GroupMemberResult(job.label, GROUP_CONNECTED, session=session, missing=missing, notes=notes)
+    except Exception as e:
+        return failed(str(e) or type(e).__name__)
+    finally:
+        if session is None and client is not None:
+            client.disconnect()
+
+
+def connect_server_group(jobs: List[GroupMemberJob],
+                         cancel: Optional[threading.Event] = None) -> List[GroupMemberResult]:
+    """Connect the planned members in parallel; results are in member order.
+
+    One member's failure never affects the others. The caller owns the returned sessions.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    logins = {}
+
+    def login_for(job):
+        p = job.profile
+        key = (normalize_host(p["server"]).lower(), p.get("auth_type") == "token",
+               (p.get("username") or "").strip().lower(), job.credential)
+        return logins.setdefault(key, _GroupLogin())
+
+    todo = [j for j in jobs if j.result is None]
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, len(todo))) as executor:
+            futures = {id(j): executor.submit(_connect_group_member, j, login_for(j), cancel) for j in todo}
+            return [j.result if j.result is not None else futures[id(j)].result() for j in jobs]
+    finally:
+        for j in jobs:
+            j.credential = ""
+
+
+def format_group_summary(name: str, results: List[GroupMemberResult]) -> str:
+    """Text for the summary dialog, or "" when every member connected with its full selection."""
+    not_connected = [r for r in results if r.status != GROUP_CONNECTED]
+    partial = [r for r in results if r.status == GROUP_CONNECTED and r.missing]
+    if not not_connected and not partial:
+        return ""
+
+    def missing_lines(r):
+        lines = [f"    {m}" for m in r.missing[:10]]
+        if len(r.missing) > 10:
+            lines.append(f"    ... and {len(r.missing) - 10} more")
+        return lines
+
+    lines = [f"Connected {len(results) - len(not_connected)} of {len(results)} server(s) in '{name}'."]
+    for title, status in (("Failed:", GROUP_FAILED), ("Skipped:", GROUP_SKIPPED)):
+        rows = [r for r in not_connected if r.status == status]
+        if rows:
+            lines += ["", title]
+            for r in rows:
+                lines += [f"- {r.label}: {r.message}"] + missing_lines(r)
+    if partial:
+        lines += ["", "Connected, but part of the saved selection is missing:"]
+        for r in partial:
+            lines += [f"- {r.label}"] + missing_lines(r)
+    return "\n".join(lines)
+
+
 def print_shadow_vm_table(shadows: List[ShadowVM], show_usage: bool = False,
                           usage_days: int = DEPLOY_DAYS_DEFAULT):
     """Print Shadow VMs in ASCII table format."""
@@ -2772,7 +3167,7 @@ def run_gui(build_only: bool = False):
             QMessageBox, QCheckBox, QTextEdit, QHeaderView,
             QFrame, QListWidget, QListWidgetItem,
             QDialog, QDialogButtonBox, QAbstractItemView, QMenu,
-            QFileDialog, QSizePolicy
+            QFileDialog, QSizePolicy, QInputDialog
         )
         from PySide6.QtCore import (
             Qt, QThread, Signal, QSortFilterProxyModel, QModelIndex
@@ -3262,6 +3657,110 @@ def run_gui(build_only: bool = False):
                 _persist_saved_servers(servers)
                 self._refresh_list()
 
+    class ManageServerGroupsDialog(QDialog):
+        """List, rename and delete server groups."""
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setWindowTitle("Manage Server Groups")
+            self.setMinimumSize(500, 360)
+            self._groups = []
+
+            layout = QVBoxLayout(self)
+            layout.addWidget(QLabel("Server Groups:"))
+            self._list = QListWidget()
+            self._list.setAlternatingRowColors(True)
+            self._list.currentRowChanged.connect(self._on_selection_changed)
+            layout.addWidget(self._list)
+
+            self._detail = QLabel("")
+            self._detail.setTextFormat(Qt.TextFormat.PlainText)
+            self._detail.setWordWrap(True)
+            self._detail.setStyleSheet("font-size: 11px;")
+            layout.addWidget(self._detail)
+
+            hint = QLabel("To change a group's servers or selections, connect the servers you want and "
+                          "use Save as Group… with the same name.")
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color: #888; font-size: 11px;")
+            layout.addWidget(hint)
+
+            btn_row = QHBoxLayout()
+            self._rename_btn = QPushButton("Rename")
+            self._rename_btn.clicked.connect(self._do_rename)
+            self._del_btn = QPushButton("Delete")
+            self._del_btn.setStyleSheet("color: #ef5350;")
+            self._del_btn.clicked.connect(self._do_delete)
+            btn_row.addWidget(self._rename_btn)
+            btn_row.addWidget(self._del_btn)
+            btn_row.addStretch()
+            close_btn = QPushButton("Close")
+            close_btn.clicked.connect(self.accept)
+            btn_row.addWidget(close_btn)
+            layout.addLayout(btn_row)
+
+            self._refresh_list()
+
+        def _refresh_list(self):
+            try:
+                self._groups = load_server_groups()
+            except ServerGroupsError as e:
+                self._groups = []
+                QMessageBox.critical(self, "Server Groups", str(e))
+            self._list.clear()
+            for g in self._groups:
+                self._list.addItem(f"{g['name']}  —  {len(g['members'])} server(s)")
+            self._on_selection_changed(self._list.currentRow())
+
+        def _on_selection_changed(self, row):
+            group = self._groups[row] if 0 <= row < len(self._groups) else None
+            self._rename_btn.setEnabled(group is not None)
+            self._del_btn.setEnabled(group is not None)
+            lines = []
+            if group:
+                profiles = {p.get("id"): p for p in _load_saved_servers()}
+                for m in group["members"]:
+                    profile = profiles.get(m["saved_server_id"])
+                    lines.append(f"{group_member_label(m, profile)}  —  {len(m['catalogs'])} catalog(s), "
+                                 f"{len(m['datastores'])} datastore(s)"
+                                 + ("" if profile else "  [saved server deleted]"))
+            self._detail.setText("\n".join(lines))
+
+        def _current_group(self):
+            row = self._list.currentRow()
+            return self._groups[row] if 0 <= row < len(self._groups) else None
+
+        def _do_rename(self):
+            group = self._current_group()
+            if not group:
+                return
+            name, ok = QInputDialog.getText(self, "Rename Group", "Group name:", text=group["name"])
+            if not ok or name.strip() == group["name"]:
+                return
+            try:
+                rename_server_group(group["id"], name)
+            except (ServerGroupsError, ServerGroupExistsError, ValueError, OSError) as e:
+                QMessageBox.warning(self, "Rename Group", str(e))
+            self._refresh_list()
+
+        def _do_delete(self):
+            group = self._current_group()
+            if not group:
+                return
+            reply = QMessageBox.question(
+                self, "Delete Group",
+                f"Delete the group '{group['name']}'?\nIts saved servers and current connections are kept.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                delete_server_group(group["id"])
+            except (ServerGroupsError, OSError) as e:
+                QMessageBox.warning(self, "Delete Group", str(e))
+            self._refresh_list()
+
     class WorkerThread(QThread):
         """Background worker thread for long-running operations."""
         finished = Signal(object)
@@ -3293,6 +3792,9 @@ def run_gui(build_only: bool = False):
             self._session = None
             self._connect_worker = None
             self._catalog_worker = None
+            self._selected_profile_id = None    # saved server last chosen in, or saved from, this dialog
+            self._connected_profile_id = None   # the one chosen when Connect was pressed
+            self._connected_with = None         # connection fields when Connect was pressed
             self._pending_default_org = default_org
             self._auto_select_all_catalogs = auto_select_catalogs
             self._auto_select_all_datastores = auto_select_datastores
@@ -3525,9 +4027,34 @@ def run_gui(build_only: bool = False):
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 saved = dlg.get_saved_entry()
                 self._populate_dlg_saved_combo(select_id=saved.get("id"))
+                self._selected_profile_id = saved.get("id")
+
+        def _connection_fields(self) -> dict:
+            use_token = self._token_check.isChecked()
+            return {
+                "server": normalize_host(self._server_input.text()).lower(),
+                "auth_type": "token" if use_token else "password",
+                "username": "" if use_token else self._username_input.text().strip(),
+                "token": self._token_input.text().strip() if use_token else "",
+            }
+
+        def _matching_profile_id(self) -> Optional[str]:
+            """The saved server this connection was made from or saved as, if it still matches."""
+            conn = self._connected_with
+            if conn is None or conn != self._connection_fields():
+                return None
+            profiles = {s.get("id"): s for s in _load_saved_servers()}
+            for pid in (self._selected_profile_id, self._connected_profile_id):
+                if not pid or pid not in profiles:
+                    continue
+                stored_token = _get_credential(pid) if conn["auth_type"] == "token" else ""
+                if profile_matches_connection(profiles[pid], conn, stored_token):
+                    return pid
+            return None
 
         def _on_dlg_saved_selected(self, index):
             if index <= 0:
+                self._selected_profile_id = None
                 self._pending_default_org = ""
                 self._auto_select_all_catalogs = False
                 self._auto_select_all_datastores = False
@@ -3538,6 +4065,7 @@ def run_gui(build_only: bool = False):
             entry = next((s for s in _load_saved_servers() if s.get("id") == server_id), None)
             if not entry:
                 return
+            self._selected_profile_id = server_id
             self._server_input.setText(entry.get("server", ""))
             self._skip_ssl.setChecked(entry.get("skip_ssl_verify", True))
             use_token = entry.get("auth_type") == "token"
@@ -3575,6 +4103,8 @@ def run_gui(build_only: bool = False):
                 auth_method = "credentials"
                 auth_args = {"username": username, "password": password}
 
+            self._connected_with = self._connection_fields()
+            self._connected_profile_id = self._selected_profile_id
             self._status_label.setText("Connecting...")
             self._connect_btn.setEnabled(False)
             self._progress.setVisible(True)
@@ -3749,6 +4279,7 @@ def run_gui(build_only: bool = False):
                 "client": self._client,
                 "catalogs": catalogs,
                 "datastores": datastores,
+                "saved_server_id": self._matching_profile_id(),
             }
             self.accept()
 
@@ -3852,6 +4383,8 @@ def run_gui(build_only: bool = False):
             self._sort_asc = True
             self.vcd_sessions: list = []  # connected VCD instances for multi-VCD scans
             self._usage_gen = 0           # bumped whenever active-usage counts are cleared
+            self._running_ops: Set[str] = set()   # "scan", "usage", "delete" while one runs
+            self._group_run: Optional[dict] = None  # set while a server group is connecting
 
             self.init_ui()
             self._refresh_sessions_ui()
@@ -3888,6 +4421,18 @@ def run_gui(build_only: bool = False):
                 "background-color: #2e7d32; color: white;"
             )
             self._add_instance_btn.clicked.connect(self._add_vcd_instance)
+            self._groups_btn = QPushButton("Server Groups")
+            self._groups_btn.setMinimumHeight(32)
+            self._groups_btn.setStyleSheet("font-size: 13px; padding: 4px 16px;")
+            self._groups_btn.setToolTip(
+                "Connect a saved group of servers at once, with their stored credentials and "
+                "saved catalog and datastore selections"
+            )
+            self._groups_menu = QMenu(self._groups_btn)
+            self._groups_menu.setToolTipsVisible(True)
+            self._groups_menu.aboutToShow.connect(self._populate_groups_menu)
+            self._groups_btn.setMenu(self._groups_menu)
+            instances_header.addWidget(self._groups_btn)
             instances_header.addWidget(self._add_instance_btn)
             instances_outer.addLayout(instances_header)
 
@@ -4490,15 +5035,19 @@ def run_gui(build_only: bool = False):
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 session = dlg.get_session()
                 if session:
-                    self.vcd_sessions.append(session)
-                    self._refresh_sessions_ui()
-                    self.scan_btn.setEnabled(True)
-                    self.log(
-                        f"Configured: {session['server']} / {session['org']} — "
-                        f"{len(session['catalogs'])} catalog(s), "
-                        f"{len(session['datastores'])} datastore(s)"
-                    )
-                    self.statusBar().showMessage("Ready to scan.")
+                    self._add_session(session)
+
+        def _add_session(self, session: dict):
+            """Add a connected session to the list (Add VCD Instance and server groups)."""
+            self.vcd_sessions.append(session)
+            self._refresh_sessions_ui()
+            self.scan_btn.setEnabled(True)
+            self.log(
+                f"Configured: {session['server']} / {session['org']} — "
+                f"{len(session['catalogs'])} catalog(s), "
+                f"{len(session['datastores'])} datastore(s)"
+            )
+            self.statusBar().showMessage("Ready to scan.")
 
         def _remove_vcd_session(self, idx: int):
             if 0 <= idx < len(self.vcd_sessions):
@@ -4567,6 +5116,164 @@ def run_gui(build_only: bool = False):
                     row_layout.addWidget(remove_btn)
                     layout.addWidget(row_widget)
 
+        # ---- server groups ----
+
+        def _op_started(self, op: str):
+            self._running_ops.add(op)
+            self._groups_btn.setEnabled(False)
+
+        def _op_finished(self, op: str):
+            self._running_ops.discard(op)
+            self._groups_btn.setEnabled(not self._running_ops and self._group_run is None)
+
+        def _populate_groups_menu(self):
+            """Rebuild the Server Groups menu from server_groups.json each time it opens."""
+            menu = self._groups_menu
+            menu.clear()
+            error = None
+            try:
+                groups = load_server_groups()
+            except ServerGroupsError as e:
+                groups, error = [], str(e)
+            if error:
+                menu.addAction("Server groups cannot be read…").triggered.connect(
+                    lambda checked=False, text=error: QMessageBox.critical(self, "Server Groups", text))
+            elif not groups:
+                menu.addAction("No saved groups").setEnabled(False)
+            for g in groups:
+                label = g["name"].replace("&", "&&")
+                action = menu.addAction(f"Connect “{label}” ({len(g['members'])} server(s))")
+                action.triggered.connect(lambda checked=False, grp=g: self._connect_group(grp))
+            menu.addSeparator()
+            save_action = menu.addAction("Save as Group…")
+            save_action.setEnabled(bool(self.vcd_sessions) and not error)
+            save_action.setToolTip("Save the connected servers and their catalog/datastore selections")
+            save_action.triggered.connect(lambda checked=False: self._save_as_group())
+            manage_action = menu.addAction("Manage Groups…")
+            manage_action.setEnabled(bool(groups))
+            manage_action.triggered.connect(lambda checked=False: ManageServerGroupsDialog(self).exec())
+
+        def _save_as_group(self):
+            if not self.vcd_sessions:
+                return
+            title = "Save as Group"
+            members, unsaved = group_members_from_sessions(self.vcd_sessions, _load_saved_servers())
+            if unsaved:
+                QMessageBox.warning(
+                    self, title,
+                    "These instances were not connected from a saved server, so a group could not log in "
+                    "to them:\n\n" + "\n".join(f"- {label}" for label in unsaved)
+                    + "\n\nSave each one as a server first: remove it here, add it again, and click "
+                      "Save Connection in the Add VCD Instance dialog before OK."
+                )
+                return
+            name, ok = QInputDialog.getText(
+                self, title, "Group name (an existing group's name updates that group):")
+            if not ok:
+                return
+            name = name.strip()
+            if not name:
+                QMessageBox.warning(self, title, "A group name is required.")
+                return
+            try:
+                existing = find_server_group(load_server_groups(), name)
+                if existing is not None:
+                    reply = QMessageBox.question(
+                        self, title,
+                        f"The group '{existing['name']}' already exists with {len(existing['members'])} "
+                        f"server(s).\nReplace it with the {len(members)} connected server(s) and their "
+                        f"current selections?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if reply != QMessageBox.StandardButton.Yes:
+                        return
+                save_server_group(name, members, overwrite=existing is not None)
+            except (ServerGroupsError, ServerGroupExistsError, OSError) as e:
+                self.log(f"Group not saved: {e}")
+                QMessageBox.critical(self, title, f"The group was not saved:\n{e}")
+                return
+            self.log(f"Saved group '{name}': {len(members)} server(s)")
+            self.statusBar().showMessage(f"Saved group '{name}'")
+
+        def _connect_group(self, group: dict):
+            if self._running_ops or self._group_run is not None:
+                return
+            sources = set()
+
+            def get_credential(server_id):
+                credential, source = _get_credential_with_source(server_id)
+                sources.add(source)
+                return credential
+
+            # Credentials are read here, on the main thread: a keyring may show its own prompt.
+            jobs = plan_group_connect(group, _load_saved_servers(), self.vcd_sessions, get_credential)
+            if "base64" in sources:
+                _gui_warn_base64_once(self)
+
+            run = {"name": group["name"], "cancel": threading.Event(), "results": None,
+                   "cleanup_enabled": self.cleanup_btn.isEnabled(),
+                   "usage_enabled": self.usage_btn.isEnabled()}
+            self._group_run = run
+            for w in (self.scan_btn, self.usage_btn, self.cleanup_btn, self._add_instance_btn,
+                      self._groups_btn, self._sessions_list_container):
+                w.setEnabled(False)
+            self.progress_bar.setVisible(True)
+            self.progress_bar.setRange(0, 0)
+            self.log(f"Connecting group '{group['name']}': {len(jobs)} server(s)...")
+            self.statusBar().showMessage(f"Connecting group '{group['name']}'...")
+
+            def work():
+                run["results"] = connect_server_group(jobs, run["cancel"])
+                return run["results"]
+
+            self.group_worker = WorkerThread(work)
+            self.group_worker.finished.connect(self._on_group_finished)
+            self.group_worker.error.connect(self._on_group_error)
+            self.group_worker.start()
+
+        def _end_group_run(self):
+            """Return every control to the state it should have now that the connect is over."""
+            run, self._group_run = self._group_run, None
+            self.progress_bar.setVisible(False)
+            self._add_instance_btn.setEnabled(True)
+            self._sessions_list_container.setEnabled(True)
+            self._groups_btn.setEnabled(not self._running_ops)
+            # Results can't change during a connect, so these two go back to what they were.
+            self.cleanup_btn.setEnabled(run["cleanup_enabled"])
+            self.usage_btn.setEnabled(run["usage_enabled"])
+            self.scan_btn.setEnabled(bool(self.vcd_sessions))
+            return run
+
+        def _on_group_error(self, message: str):
+            if self._group_run is None:     # the window was closed meanwhile
+                return
+            name = self._end_group_run()["name"]
+            self.log(f"Group '{name}' failed to connect: {message}")
+            self.statusBar().showMessage("Group connect failed")
+            QMessageBox.critical(self, "Server Group", f"Failed to connect group '{name}':\n{message}")
+
+        def _on_group_finished(self, results: list):
+            if self._group_run is None:     # the window was closed; closeEvent logged the sessions out
+                return
+            name = self._end_group_run()["name"]
+            for r in results:
+                if r.status == GROUP_CONNECTED:
+                    self._add_session(r.session)
+                elif r.status == GROUP_SKIPPED:
+                    self.log(f"Skipped: {r.label} — {r.message}")
+                else:
+                    self.log(f"Not connected: {r.label} — {r.message}")
+                for text in r.missing + r.notes:
+                    self.log(f"    {r.label}: {text}")
+            connected = sum(r.status == GROUP_CONNECTED for r in results)
+            text = f"Group '{name}': {connected} of {len(results)} server(s) connected"
+            self.log(text)
+            self.statusBar().showMessage(text + (". Ready to scan." if self.vcd_sessions else ""))
+            summary = format_group_summary(name, results)
+            if summary:
+                QMessageBox.warning(self, "Server Group", summary)
+
         # ---- scan ----
 
         def scan_shadow_vms(self):
@@ -4592,12 +5299,14 @@ def run_gui(build_only: bool = False):
             self.progress_bar.setVisible(True)
             self.progress_bar.setRange(0, 0)
 
+            self._op_started("scan")
             self.scan_worker = WorkerThread(scan_sessions, all_sessions)
             self.scan_worker.finished.connect(self._on_scan_finished)
             self.scan_worker.error.connect(self._on_scan_error)
             self.scan_worker.start()
 
         def _on_scan_error(self, error_message: str):
+            self._op_finished("scan")
             self.progress_bar.setVisible(False)
             self.scan_btn.setEnabled(True)
             self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
@@ -4609,6 +5318,7 @@ def run_gui(build_only: bool = False):
             )
 
         def _on_scan_finished(self, scan_result):
+            self._op_finished("scan")
             if isinstance(scan_result, ScanResult):
                 shadow_vms = scan_result.shadows
             else:  # a plain list of ShadowVM
@@ -4940,6 +5650,7 @@ def run_gui(build_only: bool = False):
             self.cleanup_btn.setEnabled(False)
             self.progress_bar.setVisible(True)
             self.progress_bar.setRange(0, 0)
+            self._op_started("usage")
             self.usage_worker = WorkerThread(scan_usage_sessions, list(self.vcd_sessions), shadows)
             self.usage_worker.finished.connect(lambda result, g=gen: self._on_usage_finished(result, g))
             self.usage_worker.error.connect(lambda message, g=gen: self._on_usage_error(message, g))
@@ -4957,6 +5668,7 @@ def run_gui(build_only: bool = False):
 
         def _restore_buttons_after_usage(self, current: bool):
             """current=False: the scan was discarded, so leave a newer scan or delete alone."""
+            self._op_finished("usage")
             self._usage_active = False
             self._usage_shadows = []
             for attr in ("scan_worker", "delete_worker"):
@@ -5101,6 +5813,7 @@ def run_gui(build_only: bool = False):
             # Run deletion on a background thread (it sleeps between deletes) so the
             # UI stays responsive instead of showing the macOS spinning beachball.
             self._deleted_shadow_ids = set()
+            self._op_started("delete")
             self.delete_worker = self.DeleteWorker(
                 self, list(self.vcd_sessions), selected_shadow_vms
             )
@@ -5127,6 +5840,7 @@ def run_gui(build_only: bool = False):
                 self.log(f"Failed: {shadow.name} - {result.message}")
 
         def _on_delete_finished(self, summary: dict):
+            self._op_finished("delete")
             deleted_shadows = self._deleted_shadow_ids
 
             # Remove deleted child rows from tree model; remove empty group rows
@@ -5179,10 +5893,16 @@ def run_gui(build_only: bool = False):
             self._invalidate_usage()    # a running usage scan starts no further requests
             # Wait for any running background worker so the app doesn't crash with
             # "QThread: Destroyed while thread is still running".
-            for attr in ("scan_worker", "usage_worker", "delete_worker"):
+            run, self._group_run = self._group_run, None
+            if run is not None:
+                run["cancel"].set()     # members stop at their next step
+            for attr in ("scan_worker", "usage_worker", "delete_worker", "group_worker"):
                 worker = getattr(self, attr, None)
                 if worker is not None and worker.isRunning():
                     worker.wait()
+            for r in (run["results"] or []) if run is not None else []:
+                if r.session:           # connected, but not handed to the window yet
+                    r.session["client"].disconnect()
             for session in self.vcd_sessions:
                 try:
                     session["client"].disconnect()
@@ -5192,7 +5912,8 @@ def run_gui(build_only: bool = False):
 
     if build_only:
         return {"MainWindow": MainWindow, "VCDInstanceDialog": VCDInstanceDialog,
-                "WorkerThread": WorkerThread, "EditSavedServerDialog": EditSavedServerDialog}
+                "WorkerThread": WorkerThread, "EditSavedServerDialog": EditSavedServerDialog,
+                "ManageServerGroupsDialog": ManageServerGroupsDialog}
 
     # Run the application
     app = QApplication(sys.argv)

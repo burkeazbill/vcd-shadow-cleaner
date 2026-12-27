@@ -59,6 +59,8 @@ The entire application lives in a single file: `vcd_shadow_cleaner.py`. Tests li
 
 **`delete_shadow_vms()`** — the one delete loop for CLI and GUI: 3 s pause, stop after 3 consecutive failures or any 401/403. `VCDClient.delete_shadow_vm()` polls a returned task and reports deleted / accepted_unverified / failed / timeout.
 
+**Server groups** (GUI only; the logic is module-level) — `server_groups.json` in `_CONFIG_DIR` holds `[{id, name, members: [{saved_server_id, org, catalogs, datastores}]}]`: identities only, never a credential. `load_server_groups()` raises `ServerGroupsError` on a damaged file, and every change loads first, so such a file is never overwritten. `plan_group_connect()` (main thread) reads credentials and settles members with no profile/credential or already connected; `connect_server_group()` (worker thread) connects the rest in parallel, logging in as `system` and then selecting the org like the dialog. A rejected login is never repeated: `single_attempt=True` skips the legacy fallback unless CloudAPI is absent, and members sharing a login stop after the first rejection. `match_selection()` matches by href/id, else by unique name in the same org/vCenter; it never widens, and a member with no catalogs or no datastores is not added. A session dict's `saved_server_id` is set only while the connection still matches its profile.
+
 **`ShadowVM` / `VAppTemplate`** — plain dataclasses representing API resources.
 
 **`run_gui()`** — PySide6 GUI, defined entirely inside this function. Contains nested class definitions for all Qt widgets, workers, and models. Key nested classes:
@@ -66,7 +68,8 @@ The entire application lives in a single file: `vcd_shadow_cleaner.py`. Tests li
 - `FilterPopupDialog` — multi-select filter popup
 - `WorkerThread(QThread)` — background thread for connect/discovery/scan; emits `finished(object)` and `error(str)`
 - `DeleteWorker(QThread)` — runs `delete_shadow_vms()` per VCD instance in parallel
-- `MainWindow(QMainWindow)` — the main GUI window; cascading dropdowns load tenants → catalogs (multi-select) → datastores; results shown as a tree view grouped by parent template, with Match and Active VMs columns; a "Scan for Active Usage" button (between Scan and Cleanup) fills the latter after a scan, and is disabled and cleared on re-scan, session removal and delete. Header/group checkboxes select exact matches only unless "Include weak matches in bulk select" is on; deletion takes only checked rows visible under the filters.
+- `ManageServerGroupsDialog` — rename/delete server groups
+- `MainWindow(QMainWindow)` — the main GUI window; cascading dropdowns load tenants → catalogs (multi-select) → datastores; results shown as a tree view grouped by parent template, with Match and Active VMs columns; a "Scan for Active Usage" button (between Scan and Cleanup) fills the latter after a scan, and is disabled and cleared on re-scan, session removal and delete. Header/group checkboxes select exact matches only unless "Include weak matches in bulk select" is on; deletion takes only checked rows visible under the filters. The "Server Groups" menu connects/saves/manages groups; `_running_ops` disables it during a scan, usage scan or delete, and `_group_run` disables every action while a group connects. New sessions go through `_add_session()`.
 
 `run_gui(build_only=True)` returns the GUI classes without starting the app (used by the offscreen test).
 
@@ -98,5 +101,5 @@ The app loads a `.env` file from the working directory on startup. Supported var
 - **Destructive tool** — deletions are permanent and cannot be undone. The GUI requires explicit confirmation before any delete; the CLI requires `yes` typed on the controlling terminal.
 - SSL verification is disabled by default (`verify_ssl=False`) via `urllib3.disable_warnings`. The UI exposes a toggle for this.
 - The shared delete loop applies a 3-second sleep between each VM deletion to avoid hitting VCD rate limits.
-- `servers.json` is written atomically with mode 0600; a credential falls back to its base64 copy there when the keyring has none.
+- `servers.json` and `server_groups.json` are written atomically with mode 0600; a credential falls back to its base64 copy in `servers.json` when the keyring has none.
 - Multi-catalog selection is supported in the GUI (checkboxes in a list); CLI accepts comma-separated catalog names.
