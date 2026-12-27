@@ -1,6 +1,8 @@
 """Offline fakes for vcd_shadow_cleaner tests: a fake requests session, no network."""
 import fnmatch
 import json
+import re
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
 import requests
@@ -142,6 +144,57 @@ def paged(recs, cap=None, total=None, fail_pages=(), honor_filter=True):
         chunk = data[(page - 1) * size: page * size]
         return Resp(200, {"total": len(data) if total is None else total, "record": chunk,
                           "page": page, "pageSize": size})
+
+    return handler
+
+
+AUDIT = "GET /cloudapi/1.0.0/auditTrail"
+VAPP_CREATE = "com/vmware/vcloud/event/vapp/create"
+TEMPLATE_TYPE = "com.vmware.vcloud.entity.vapptemplate"
+DAY = 24 * 60 * 60 * 1000
+
+
+def iso(ms):
+    return (datetime.fromtimestamp(ms // 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            + f".{ms % 1000:03d}Z")
+
+
+def create_event(ms, template_uuid, n=None, status="SUCCESS", ref_type=TEMPLATE_TYPE, **kw):
+    """One audit-log vApp create event. ms: epoch milliseconds."""
+    create_event.n += 1
+    ref = {"id": f"urn:vcloud:vapptemplate:{template_uuid}" if template_uuid else None,
+           "name": "tpl", "type": ref_type}
+    ev = {"eventId": f"urn:vcloud:audit:{n or create_event.n}", "timestamp": iso(ms), "eventStatus": status,
+          "eventType": VAPP_CREATE, "_ms": ms,
+          "additionalProperties": {"vapp.id": {"id": f"urn:vcloud:vapp:{create_event.n}"},
+                                   "vapp.sourceVmContainer.ref": ref}}
+    ev.update(kw)
+    return ev
+
+
+create_event.n = 0
+
+
+def audit_log(events, max_page=128):
+    """auditTrail handler: applies the eventType/timestamp filter, sorting and paging like VCD."""
+
+    def handler(call):
+        conds = call.query["filter"].split(";")
+        assert conds[0] == f"eventType=={VAPP_CREATE}", "audit queries must always filter by event type"
+        assert call.headers["Accept"] == "application/json;version=38.0"
+        rows = [e for e in events if e["eventType"] == VAPP_CREATE]
+        for cond in conds[1:]:
+            fld, op, val = re.fullmatch(r"(\w+)(=ge=|=lt=)(.+)", cond).groups()
+            assert fld == "timestamp"
+            rows = [e for e in rows if (iso(e["_ms"]) >= val if op == "=ge=" else iso(e["_ms"]) < val)]
+        desc = call.query.get("sortDesc") == "timestamp"
+        assert desc or call.query.get("sortAsc") == "timestamp"
+        rows.sort(key=lambda e: e["_ms"], reverse=desc)
+        page, size = int(call.query["page"]), int(call.query["pageSize"])
+        assert size <= 128
+        size = min(size, max_page)
+        return Resp(200, {"values": rows[(page - 1) * size: page * size], "resultTotal": len(rows),
+                          "pageCount": -(-len(rows) // size), "page": page, "pageSize": size})
 
     return handler
 
