@@ -66,6 +66,7 @@ RETRY_STATUSES = frozenset({429, 502, 503, 504})
 GET_MAX_ATTEMPTS = 3                         # GETs only; never retried for POST/DELETE
 RETRY_BACKOFF_SECONDS = 1.0                  # 1 s, 2 s, ... (Retry-After honoured, capped)
 PAGE_SIZE = 100
+USAGE_PAGE_SIZE = 128                        # VCD's maximum query page size (active-usage queries)
 MAX_PAGES = 10000
 
 # ---- Delete behaviour ----
@@ -88,6 +89,9 @@ MATCH_EXACT = "exact"
 MATCH_NAME = "name"
 MATCH_SUBSTRING = "substring"
 WEAK_MATCHES = (MATCH_NAME, MATCH_SUBSTRING)
+
+USAGE_MAX_CONSUMERS = 5      # consumer names kept per shadow for the tooltip / JSON
+NOT_ASSESSED = "\u2013"      # shown for an active-usage count that was not assessed
 
 
 def _sleep(seconds: float) -> None:
@@ -532,6 +536,11 @@ class ShadowVM:
     match_rule: str = ""         # parent_ref | container_name | name_prefix | name_token
     template_href: str = ""      # href of the matched template
     ambiguous_with: List[dict] = field(default_factory=list)
+    # Active usage (scan_active_usage). None = not assessed (never 0 after a failure).
+    # The count is the consumer count of the shadow's parent template on this datastore,
+    # shared by every shadow of that template there; usage_consumers is a short sample.
+    active_usage_count: Optional[int] = None
+    usage_consumers: List[str] = field(default_factory=list)
 
     @property
     def is_weak(self) -> bool:
@@ -639,6 +648,57 @@ class ScanResult:
         self.unmatched += other.unmatched
         self.errors.extend(other.errors)
         self.warnings.extend(other.warnings)
+
+
+@dataclass
+class UsageResult:
+    """Result of scan_active_usage: how many shadows were assessed, plus errors and warnings."""
+    assessed: int = 0
+    errors: List[dict] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        return not self.errors
+
+    def extend(self, other: "UsageResult") -> None:
+        self.assessed += other.assessed
+        self.errors.extend(other.errors)
+        self.warnings.extend(other.warnings)
+
+
+def format_usage(count: Optional[int]) -> str:
+    """Display text for an active-usage count: the number, or a dash when not assessed."""
+    return NOT_ASSESSED if count is None else str(count)
+
+
+def group_usage(shadows: List["ShadowVM"]) -> Tuple[Optional[int], bool]:
+    """(total, all_assessed) for a group of shadows.
+
+    Every shadow of one template on one datastore carries that template's consumer count,
+    so the total adds each distinct parent template once (not once per shadow). total is
+    None when no shadow was assessed.
+    """
+    seen, total, assessed, missing = set(), 0, False, False
+    for s in shadows:
+        if s.active_usage_count is None:
+            missing = True
+            continue
+        key = (s.vcd_server, s.datastore_name, s.vc_name, _ref_key(s.template_href or s.parent_ref)
+               or s.container_name)
+        if key in seen:
+            continue
+        seen.add(key)
+        total += s.active_usage_count
+        assessed = True
+    return (total if assessed else None), not missing
+
+
+def format_group_usage(shadows: List["ShadowVM"]) -> str:
+    total, complete = group_usage(shadows)
+    if total is None:
+        return NOT_ASSESSED
+    return str(total) if complete else f"{total}+"
 
 
 def format_error(err) -> str:
@@ -749,14 +809,15 @@ class VCDClient:
         return data
 
     def _query_records(self, query_type: str, *, stage: str, target: str,
-                       filters: Optional[List[Tuple[str, str]]] = None) -> List[dict]:
+                       filters: Optional[List[Tuple[str, str]]] = None,
+                       page_size: int = PAGE_SIZE) -> List[dict]:
         """Fetch every record of a typed query, page by page, sorted by name.
 
         Paging continues while fetched < total. A failure on any page raises; a partial
         list is never returned. Filter values with filter-syntax characters are not sent
         (callers filter those records client-side).
         """
-        params = {"type": query_type, "format": "records", "pageSize": PAGE_SIZE, "sortAsc": "name"}
+        params = {"type": query_type, "format": "records", "pageSize": page_size, "sortAsc": "name"}
         fiql = [f"{fld}=={val}" for fld, val in (filters or []) if _fiql_safe(val)]
         if fiql:
             params["filter"] = ";".join(fiql)
@@ -1171,6 +1232,32 @@ class VCDClient:
                             f"vCenter reference, so they could not be scoped to one vCenter; kept")
         return shadows
 
+    # ---- active usage (read-only queries) ----
+
+    def get_template_lineage(self) -> dict:
+        """vApp template uuid -> appTemplateId (the template lineage id), for every vApp template."""
+        records = self._query_records("adminVAppTemplate", stage="usage templates",
+                                      target="all vApp templates", page_size=USAGE_PAGE_SIZE)
+        return {_ref_key(r.get("href")): r.get("appTemplateId") for r in records if r.get("href")}
+
+    def get_vapp_lineage(self) -> dict:
+        """vApp uuid -> appTemplateId (the template lineage it was instantiated from), for every vApp."""
+        records = self._query_records("adminVApp", stage="usage vApps", target="all vApps",
+                                      page_size=USAGE_PAGE_SIZE)
+        return {_ref_key(r.get("href")): r.get("appTemplateId") for r in records if r.get("href")}
+
+    def get_vms_on_datastore(self, datastore_name: str) -> List[dict]:
+        """adminVM records (VMs inside vApps and vApp templates) on one datastore."""
+        records = self._query_records("adminVM", stage="usage VMs", target=f"datastore '{datastore_name}'",
+                                      filters=[("datastoreName", datastore_name)],
+                                      page_size=USAGE_PAGE_SIZE)
+        return [r for r in records if r.get("datastoreName", datastore_name) == datastore_name]
+
+    def get_vcenter_names(self) -> dict:
+        """vCenter uuid -> name, to tell same-named datastores on different vCenters apart."""
+        records = self._query_records("virtualCenter", stage="usage vCenters", target="vCenters")
+        return {_ref_key(r.get("href")): r.get("name") or "" for r in records if r.get("href")}
+
     # ---- delete ----
 
     def _task_href_from_response(self, resp) -> str:
@@ -1528,7 +1615,169 @@ def scan_sessions(sessions: list) -> ScanResult:
     return combined
 
 
-def print_shadow_vm_table(shadows: List[ShadowVM]):
+def scan_active_usage(client: VCDClient, shadows: List[ShadowVM], vcd_server: str = "") -> UsageResult:
+    """Count the VMs that currently use each shadow's parent template. Read-only, informational.
+
+    Sets shadow.active_usage_count and shadow.usage_consumers in place. Shadows not assessed
+    (a query failed, no parent template, no template lineage) stay at None: never 0.
+
+    How: vApps and vApp templates carry appTemplateId, the id of the template lineage they
+    came from. A shadow's parent template (its template_href) has that id too. The consumers
+    are the adminVM records on the shadow's datastore (and vCenter) whose vApp, or whose vApp
+    template other than the parent itself, has the same appTemplateId. VCD has no direct
+    shadow-to-consumer link, so:
+      - the count belongs to the parent template on that datastore, and every shadow of that
+        template there shows the same number (it is not per individual shadow);
+      - a vApp or vApp template with no appTemplateId cannot be attributed, so counts can be
+        low; template-VM consumers share the lineage id but their source link is unverified.
+    """
+    result = UsageResult()
+    for s in shadows:
+        s.active_usage_count = None
+        s.usage_consumers = []
+
+    def record_error(e: VCDError):
+        err = e.to_dict()
+        err["server"] = vcd_server
+        result.errors.append(err)
+
+    targets = []
+    no_parent = no_ds = 0
+    for s in shadows:
+        key = _ref_key(s.template_href or s.parent_ref)
+        if not key:
+            no_parent += 1
+        elif not s.datastore_name:
+            no_ds += 1
+        else:
+            targets.append((s, key))
+    if no_parent:
+        result.warnings.append(f"{no_parent} shadow VM(s) have no parent template reference; "
+                               f"active usage not assessed")
+    if no_ds:
+        result.warnings.append(f"{no_ds} shadow VM(s) have no datastore name; active usage not assessed")
+    if not targets:
+        return result
+
+    try:
+        templates = client.get_template_lineage()
+        vapps = client.get_vapp_lineage()
+    except VCDError as e:
+        record_error(e)
+        return result
+
+    vms_by_ds: dict = {}
+    for ds in sorted({s.datastore_name for s, _ in targets}):
+        try:
+            vms_by_ds[ds] = client.get_vms_on_datastore(ds)
+        except VCDError as e:
+            record_error(e)
+
+    vc_names: Optional[dict] = None
+    vc_failed = False
+    if any(s.vc_name for s, _ in targets) and any(vm.get("vc") for vms in vms_by_ds.values() for vm in vms):
+        try:
+            vc_names = client.get_vcenter_names()
+        except VCDError as e:
+            record_error(e)
+            vc_failed = True
+
+    def lineage_of(vm: dict, parent_key: str) -> Optional[str]:
+        container = vm.get("container") or ""
+        key = _ref_key(container)
+        if "/vapptemplate/" in container.lower():
+            return None if key == parent_key else templates.get(key)
+        return vapps.get(key)
+
+    cache: dict = {}
+
+    def consumers(ds: str, vc_name: str, parent_key: str, lineage: str) -> Tuple[int, List[str]]:
+        ck = (ds, vc_name, parent_key)
+        if ck in cache:
+            return cache[ck]
+        count, names = 0, []
+        for vm in vms_by_ds[ds]:
+            if str(vm.get("isDeleted")).lower() == "true":
+                continue
+            if vc_name and vc_names and vm.get("vc"):
+                seen_vc = vc_names.get(_ref_key(vm["vc"]))
+                if seen_vc and seen_vc != vc_name:
+                    continue
+            if lineage_of(vm, parent_key) != lineage:
+                continue
+            count += 1
+            if len(names) < USAGE_MAX_CONSUMERS:
+                where = vm.get("containerName") or ""
+                label = f"{where} / {vm.get('name', '')}" if where else (vm.get("name") or "")
+                names.append(f"{label} (template)" if "/vapptemplate/" in (vm.get("container") or "").lower()
+                             else label)
+        cache[ck] = (count, names)
+        return cache[ck]
+
+    no_lineage = 0
+    for s, parent_key in targets:
+        if s.datastore_name not in vms_by_ds or (s.vc_name and vc_failed):
+            continue
+        lineage = templates.get(parent_key)
+        if not lineage:
+            no_lineage += 1
+            continue
+        s.active_usage_count, s.usage_consumers = consumers(s.datastore_name, s.vc_name, parent_key, lineage)
+        s.usage_consumers = list(s.usage_consumers)
+        result.assessed += 1
+    if no_lineage:
+        result.warnings.append(f"{no_lineage} shadow VM(s): the parent template has no appTemplateId in "
+                               f"VCD, so its users cannot be found; active usage not assessed")
+
+    unlinked = sum(1 for vms in vms_by_ds.values() for vm in vms
+                   if not lineage_of(vm, "") and str(vm.get("isDeleted")).lower() != "true")
+    if unlinked:
+        result.warnings.append(f"{unlinked} VM(s) on the scanned datastores sit in vApps or vApp templates "
+                               f"with no template link (appTemplateId); any that use a shadow are not "
+                               f"counted, so counts may be low")
+    return result
+
+
+def scan_usage_sessions(sessions: list, shadows: List[ShadowVM]) -> UsageResult:
+    """Run scan_active_usage for each VCD session's shadows, in parallel (GUI multi-VCD).
+
+    A session's failure is recorded in errors and leaves only its shadows at None.
+    """
+    from collections import defaultdict
+    from concurrent.futures import ThreadPoolExecutor
+
+    combined = UsageResult()
+    by_server: dict = defaultdict(list)
+    for s in shadows:
+        by_server[s.vcd_server].append(s)
+        s.active_usage_count = None
+        s.usage_consumers = []
+    clients = {sess["server"]: sess["client"] for sess in sessions}
+
+    jobs = []
+    for server, group in by_server.items():
+        client = clients.get(server)
+        if client is None:
+            combined.errors.append({"type": "UsageError", "stage": "usage", "target": server,
+                                    "http_status": None, "server": server,
+                                    "message": f"no connected session for '{server}'"})
+        else:
+            jobs.append((server, client, group))
+    if not jobs:
+        return combined
+    with ThreadPoolExecutor(max_workers=len(jobs)) as executor:
+        futures = [(server, executor.submit(scan_active_usage, client, group, server))
+                   for server, client, group in jobs]
+        for server, future in futures:
+            try:
+                combined.extend(future.result())
+            except Exception as e:
+                combined.errors.append({"type": type(e).__name__, "stage": "usage", "target": server,
+                                        "http_status": None, "message": str(e), "server": server})
+    return combined
+
+
+def print_shadow_vm_table(shadows: List[ShadowVM], show_usage: bool = False):
     """Print Shadow VMs in ASCII table format."""
     if not shadows:
         print("\nNo Shadow VMs found matching the criteria.")
@@ -1545,6 +1794,8 @@ def print_shadow_vm_table(shadows: List[ShadowVM]):
         ("Org", lambda s: s.org_name),
         ("Datastore", lambda s: s.datastore_name),
     ]
+    if show_usage:
+        cols.append(("Active VMs", lambda s: format_usage(s.active_usage_count)))
     widths = [max(len(title), max(len(str(fn(s) or "")) for s in shadows)) for title, fn in cols]
     total_width = sum(widths) + 3 * len(cols) + 1
 
@@ -1644,6 +1895,8 @@ def _shadow_json(s: ShadowVM) -> dict:
         "match_rule": s.match_rule,
         "parent_ref": s.parent_ref,
         "ambiguous_with": s.ambiguous_with,
+        "active_usage_count": s.active_usage_count,
+        "usage_consumers": s.usage_consumers,
     }
 
 
@@ -1857,6 +2110,16 @@ def run_cli(args):
             scan = scan_shadow_vms(client, cats, dss, vcd_server=args.server, debug=args.debug)
         scan.warnings[:0] = warnings
         shadows = scan.shadows
+
+        # Opt-in, informational: how many VMs use each shadow's parent template. A failed
+        # query leaves the counts unassessed and follows the incomplete convention (exit 4).
+        check_usage = bool(getattr(args, "check_usage", False))
+        usage = None
+        if check_usage and scan.complete and shadows:
+            with contextlib.redirect_stdout(info):
+                usage = scan_active_usage(client, shadows, vcd_server=args.server)
+            scan.warnings.extend(usage.warnings)
+            scan.errors.extend(usage.errors)
         for w in scan.warnings:
             print(f"WARNING: {w}", file=sys.stderr)
 
@@ -1879,6 +2142,7 @@ def run_cli(args):
             "complete": scan.complete,
             "errors": scan.errors,
             "warnings": scan.warnings,
+            "usage_checked": usage is not None,
             "counts": scan.counts,
             "count": len(shadows),
             "delete_candidates": len(to_delete),
@@ -1886,7 +2150,7 @@ def run_cli(args):
         }
 
         if not as_json:
-            print_shadow_vm_table(shadows)
+            print_shadow_vm_table(shadows, show_usage=usage is not None)
             c = scan.counts
             print(f"Matches: {c['exact']} exact, {c['weak']} weak (name/substring); "
                   f"{c['other_template']} shadow VM(s) belong to other templates; {c['unmatched']} unmatched")
@@ -1894,7 +2158,8 @@ def run_cli(args):
         if not scan.complete:
             for e in scan.errors:
                 print(f"ERROR: {format_error(e)}", file=sys.stderr)
-            print("ERROR: Scan incomplete; results may be missing. Nothing will be deleted.", file=sys.stderr)
+            print("ERROR: Scan incomplete (or the active-usage check failed); results may be missing. "
+                  "Nothing will be deleted.", file=sys.stderr)
             if as_json:
                 emit_json(payload)
             return EXIT_VCD
@@ -2015,8 +2280,9 @@ def run_gui(build_only: bool = False):
     COL_VCD = 5
     COL_ORG = 6
     COL_MATCH = 7
+    COL_USAGE = 8
     COLUMN_HEADERS = ["", "Parent Template", "Catalog", "Shadow VMs", "Datastore", "VCD Instance", "Org",
-                      "Match"]
+                      "Match", "Active VMs"]
     FILTERABLE_COLUMNS = {COL_CATALOG, COL_TEMPLATE, COL_DATASTORE, COL_VCD, COL_ORG, COL_MATCH}
 
     class ColumnFilterProxyModel(QSortFilterProxyModel):
@@ -2112,8 +2378,9 @@ def run_gui(build_only: bool = False):
                     self.result_set.add(item.text())
             self.accept()
 
-    SORTABLE_COLUMNS = {COL_TEMPLATE, COL_CATALOG, COL_VMNAME, COL_DATASTORE, COL_VCD, COL_ORG, COL_MATCH}
-    NUMERIC_COLUMNS = {COL_VMNAME}
+    SORTABLE_COLUMNS = {COL_TEMPLATE, COL_CATALOG, COL_VMNAME, COL_DATASTORE, COL_VCD, COL_ORG, COL_MATCH,
+                        COL_USAGE}
+    NUMERIC_COLUMNS = {COL_VMNAME, COL_USAGE}
 
     class FilterHeaderView(QHeaderView):
         """Header view with a select-all checkbox in col 0, left-click sort, and right-click filters."""
@@ -3062,6 +3329,7 @@ def run_gui(build_only: bool = False):
             self._sort_col = -1
             self._sort_asc = True
             self.vcd_sessions: list = []  # connected VCD instances for multi-VCD scans
+            self._usage_gen = 0           # bumped whenever active-usage counts are cleared
 
             self.init_ui()
             self._refresh_sessions_ui()
@@ -3116,6 +3384,19 @@ def run_gui(build_only: bool = False):
             self.scan_btn.setEnabled(False)
             self.scan_btn.setMinimumHeight(35)
             btn_layout.addWidget(self.scan_btn)
+
+            self.usage_btn = QPushButton("Scan for Active Usage")
+            self.usage_btn.clicked.connect(self.scan_active_usage_clicked)
+            self.usage_btn.setEnabled(False)
+            self.usage_btn.setMinimumHeight(35)
+            self.usage_btn.setToolTip(
+                "Counts the VMs in vApps and vApp templates that use each shadow's parent template "
+                "(informational only; it changes nothing and does not affect cleanup).\n"
+                "The count belongs to the template on that datastore, not to one shadow. vApps with "
+                "no template link in VCD cannot be attributed, and vApp-template consumers cannot be "
+                "confirmed, so counts can be low."
+            )
+            btn_layout.addWidget(self.usage_btn)
 
             self.cleanup_btn = QPushButton("Cleanup Shadows")
             self.cleanup_btn.clicked.connect(self.cleanup_shadows)
@@ -3225,6 +3506,7 @@ def run_gui(build_only: bool = False):
             for c in (COL_TEMPLATE, COL_CATALOG, COL_VMNAME, COL_DATASTORE, COL_VCD, COL_ORG):
                 header.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
             header.setSectionResizeMode(COL_MATCH, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(COL_USAGE, QHeaderView.ResizeMode.ResizeToContents)
 
             self._tree_model.itemChanged.connect(self._on_item_changed)
 
@@ -3396,10 +3678,8 @@ def run_gui(build_only: bool = False):
             if col in NUMERIC_COLUMNS:
                 def sort_key(row_items):
                     text = row_items[col].text() if row_items[col] else ""
-                    try:
-                        return int(text)
-                    except (ValueError, TypeError):
-                        return -1
+                    m = re.match(r"\d+", text)   # "5", "5+"; the not-assessed dash sorts lowest
+                    return int(m.group(0)) if m else -1
             else:
                 def sort_key(row_items):
                     return row_items[col].text().lower() if row_items[col] else ""
@@ -3453,12 +3733,12 @@ def run_gui(build_only: bool = False):
                     if include_shadows:
                         writer.writerow(
                             ["Parent Template", "VM Name", "Catalog", "Datastore",
-                             "VCD Instance", "Org"]
+                             "VCD Instance", "Org", "Active VMs"]
                         )
                     else:
                         writer.writerow(
                             ["Parent Template", "Catalog", "Shadow VMs", "Datastore",
-                             "VCD Instance", "Org"]
+                             "VCD Instance", "Org", "Active VMs"]
                         )
 
                     for group_row in range(self._tree_model.rowCount()):
@@ -3471,6 +3751,9 @@ def run_gui(build_only: bool = False):
                         datastore_name = self._tree_model.item(group_row, COL_DATASTORE).text()
                         vcd_name = self._tree_model.item(group_row, COL_VCD).text()
                         org_name = self._tree_model.item(group_row, COL_ORG).text()
+                        usage_text = self._tree_model.item(group_row, COL_USAGE).text()
+                        if usage_text == NOT_ASSESSED:
+                            usage_text = ""
 
                         if include_shadows:
                             for child_row in range(grp_chk.rowCount()):
@@ -3479,19 +3762,22 @@ def run_gui(build_only: bool = False):
                                 if shadow is not None:
                                     vm_name = shadow.name
                                     ds = shadow.datastore_name or datastore_name
+                                    child_usage = "" if shadow.active_usage_count is None \
+                                        else str(shadow.active_usage_count)
                                 else:
                                     tpl_item = grp_chk.child(child_row, COL_TEMPLATE)
                                     vm_name = tpl_item.text().strip() if tpl_item else ""
                                     ds = datastore_name
+                                    child_usage = ""
                                 writer.writerow(
                                     [template_name, vm_name, catalog_name, ds,
-                                     vcd_name, org_name]
+                                     vcd_name, org_name, child_usage]
                                 )
                                 rows_written += 1
                         else:
                             writer.writerow(
                                 [template_name, catalog_name, vm_count, datastore_name,
-                                 vcd_name, org_name]
+                                 vcd_name, org_name, usage_text]
                             )
                             rows_written += 1
             except Exception as e:
@@ -3674,6 +3960,7 @@ def run_gui(build_only: bool = False):
                     self._tree_model.removeRow(group_row)
 
                 self.shadow_vms = [s for s in self.shadow_vms if s.vcd_server != server]
+                self._reset_usage()
                 self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
                 self._update_summary()
                 self._update_selected_count()
@@ -3739,6 +4026,7 @@ def run_gui(build_only: bool = False):
             self.statusBar().showMessage("Scanning...")
             self.scan_btn.setEnabled(False)
             self.cleanup_btn.setEnabled(False)
+            self._reset_usage()
             self.progress_bar.setVisible(True)
             self.progress_bar.setRange(0, 0)
 
@@ -3751,6 +4039,7 @@ def run_gui(build_only: bool = False):
             self.progress_bar.setVisible(False)
             self.scan_btn.setEnabled(True)
             self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
+            self.usage_btn.setEnabled(len(self.shadow_vms) > 0)
             self.log(f"Scan failed: {error_message}")
             self.statusBar().showMessage("Scan failed")
             QMessageBox.critical(
@@ -3763,6 +4052,7 @@ def run_gui(build_only: bool = False):
             else:  # a plain list of ShadowVM
                 shadow_vms, scan_result = list(scan_result), ScanResult(shadows=list(scan_result))
             self.shadow_vms = shadow_vms
+            self._usage_gen += 1
 
             # Clear filters, sort state, and rebuild model
             self._active_filters.clear()
@@ -3843,8 +4133,13 @@ def run_gui(build_only: bool = False):
                 grp_match.setEditable(False)
                 grp_match.setData(True, IS_GROUP_ROLE)
 
+                grp_usage = QStandardItem(format_group_usage(group_shadows))
+                grp_usage.setEditable(False)
+                grp_usage.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                grp_usage.setData(True, IS_GROUP_ROLE)
+
                 self._tree_model.appendRow(
-                    [grp_chk, grp_tpl, grp_cat, grp_vm, grp_ds, grp_vcd, grp_org, grp_match]
+                    [grp_chk, grp_tpl, grp_cat, grp_vm, grp_ds, grp_vcd, grp_org, grp_match, grp_usage]
                 )
 
                 # Child rows: VM name (indented) in COL_TEMPLATE; VCD/Org blank (implied by group)
@@ -3891,8 +4186,13 @@ def run_gui(build_only: bool = False):
                         match_item.setForeground(QColor(255, 167, 38))
                         tpl_item.setToolTip("Weak match (name/substring only): not selected by bulk select")
 
+                    usage_item = QStandardItem(format_usage(shadow.active_usage_count))
+                    usage_item.setEditable(False)
+                    usage_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
                     grp_chk.appendRow(
-                        [chk_item, tpl_item, cat_item, vm_item, ds_item, vcd_item, org_item, match_item]
+                        [chk_item, tpl_item, cat_item, vm_item, ds_item, vcd_item, org_item, match_item,
+                         usage_item]
                     )
 
             self._tree_model.setHorizontalHeaderLabels(COLUMN_HEADERS)
@@ -3909,6 +4209,7 @@ def run_gui(build_only: bool = False):
             self.progress_bar.setVisible(False)
             self.scan_btn.setEnabled(True)
             self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
+            self.usage_btn.setEnabled(len(self.shadow_vms) > 0)
             self.results_table.header().set_check_state(Qt.CheckState.Unchecked)
             state = "complete" if scan_result.complete else "INCOMPLETE"
             self.statusBar().showMessage(f"Scan {state}: {len(self.shadow_vms)} Shadow VMs found")
@@ -3927,6 +4228,119 @@ def run_gui(build_only: bool = False):
                     self, "Scan Incomplete",
                     "Some queries failed, so these results are partial:\n\n"
                     + "\n".join(format_error(e) for e in scan_result.errors[:10])
+                )
+
+        # ---- active usage ----
+
+        def _refresh_usage_cells(self):
+            """Rewrite the Active VMs column from the shadows' counts (group rows: per template)."""
+            model = self._tree_model
+            model.blockSignals(True)
+            for group_row in range(model.rowCount()):
+                group_item = model.item(group_row, 0)
+                if group_item is None:
+                    continue
+                shadows = []
+                for child_row in range(group_item.rowCount()):
+                    cat_cell = group_item.child(child_row, COL_CATALOG)
+                    shadow = cat_cell.data(SHADOW_VM_ROLE) if cat_cell else None
+                    usage_cell = group_item.child(child_row, COL_USAGE)
+                    if shadow is None or usage_cell is None:
+                        continue
+                    shadows.append(shadow)
+                    usage_cell.setText(format_usage(shadow.active_usage_count))
+                    usage_cell.setToolTip(self._usage_tooltip(shadow))
+                grp_cell = model.item(group_row, COL_USAGE)
+                if grp_cell is not None:
+                    grp_cell.setText(format_group_usage(shadows))
+                    grp_cell.setToolTip(
+                        "VMs in vApps and vApp templates using this template's shadows on this datastore"
+                        if any(s.active_usage_count is not None for s in shadows) else "")
+            model.blockSignals(False)
+            self.results_table.viewport().update()
+
+        @staticmethod
+        def _usage_tooltip(shadow: ShadowVM) -> str:
+            if shadow.active_usage_count is None:
+                return "Not assessed"
+            tip = (f"{shadow.active_usage_count} VM(s) use this shadow's parent template on this "
+                   f"datastore (shared by all of the template's shadows here)")
+            if shadow.usage_consumers:
+                tip += "\n" + "\n".join(shadow.usage_consumers)
+                more = shadow.active_usage_count - len(shadow.usage_consumers)
+                if more > 0:
+                    tip += f"\n... and {more} more"
+            return tip
+
+        def _reset_usage(self):
+            """Clear every active-usage count, disable the button and invalidate a running scan."""
+            self._usage_gen += 1
+            for s in self.shadow_vms:
+                s.active_usage_count = None
+                s.usage_consumers = []
+            self.usage_btn.setEnabled(False)
+            self._refresh_usage_cells()
+
+        def scan_active_usage_clicked(self):
+            if not self.shadow_vms or not self.vcd_sessions:
+                return
+            shadows = list(self.shadow_vms)
+            gen = self._usage_gen
+            self.log(f"Scanning active usage for {len(shadows)} Shadow VM(s)...")
+            self.statusBar().showMessage("Scanning active usage...")
+            self.usage_btn.setEnabled(False)
+            self.scan_btn.setEnabled(False)
+            self.cleanup_btn.setEnabled(False)
+            self.progress_bar.setVisible(True)
+            self.progress_bar.setRange(0, 0)
+            self.usage_worker = WorkerThread(scan_usage_sessions, list(self.vcd_sessions), shadows)
+            self.usage_worker.finished.connect(lambda result, g=gen: self._on_usage_finished(result, g))
+            self.usage_worker.error.connect(lambda message, g=gen: self._on_usage_error(message, g))
+            self.usage_worker.start()
+
+        def _restore_buttons_after_usage(self, current: bool):
+            self.progress_bar.setVisible(False)
+            self.scan_btn.setEnabled(bool(self.vcd_sessions))
+            self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
+            self.usage_btn.setEnabled(current and len(self.shadow_vms) > 0)
+
+        def _on_usage_error(self, message: str, gen: int):
+            current = gen == self._usage_gen
+            if not current:
+                self._reset_usage()
+            else:
+                for s in self.shadow_vms:
+                    s.active_usage_count = None
+                    s.usage_consumers = []
+                self._refresh_usage_cells()
+            self._restore_buttons_after_usage(current)
+            self.log(f"Active usage scan failed: {message}")
+            self.statusBar().showMessage("Active usage scan failed")
+            if current:
+                QMessageBox.critical(self, "Active Usage Error", f"Failed to scan active usage:\n{message}")
+
+        def _on_usage_finished(self, result, gen: int):
+            if gen != self._usage_gen:   # shadows were re-scanned, deleted or removed meanwhile
+                self._reset_usage()
+                self._restore_buttons_after_usage(False)
+                self.statusBar().showMessage("Active usage results discarded: the results changed")
+                return
+            self._refresh_usage_cells()
+            self._restore_buttons_after_usage(True)
+            state = "complete" if result.complete else "INCOMPLETE"
+            self.statusBar().showMessage(
+                f"Active usage scan {state}: {result.assessed} of {len(self.shadow_vms)} assessed")
+            self.log(f"Active usage scan {state}: {result.assessed} of {len(self.shadow_vms)} "
+                     f"Shadow VM(s) assessed")
+            for w in result.warnings:
+                self.log(f"Warning: {w}")
+            for e in result.errors:
+                self.log(f"Error: {format_error(e)}")
+            if not result.complete:
+                QMessageBox.warning(
+                    self, "Active Usage Incomplete",
+                    "Some queries failed; shadows that could not be assessed show a dash:\n\n"
+                    + "\n".join(format_error(e) for e in result.errors[:10])
                 )
 
         # ---- cleanup ----
@@ -4001,6 +4415,7 @@ def run_gui(build_only: bool = False):
             self.statusBar().showMessage("Deleting Shadow VMs...")
             self.cleanup_btn.setEnabled(False)
             self.scan_btn.setEnabled(False)
+            self._reset_usage()
             self.progress_bar.setVisible(True)
             self.progress_bar.setRange(0, len(selected_shadow_vms))
             self.progress_bar.setValue(0)
@@ -4059,6 +4474,7 @@ def run_gui(build_only: bool = False):
             self._tree_model.blockSignals(False)
 
             self.shadow_vms = [s for s in self.shadow_vms if id(s) not in deleted_shadows]
+            self._reset_usage()
 
             self.progress_bar.setVisible(False)
             self.scan_btn.setEnabled(True)
@@ -4084,7 +4500,7 @@ def run_gui(build_only: bool = False):
         def closeEvent(self, event):
             # Wait for any running background worker so the app doesn't crash with
             # "QThread: Destroyed while thread is still running".
-            for attr in ("scan_worker", "delete_worker"):
+            for attr in ("scan_worker", "usage_worker", "delete_worker"):
                 worker = getattr(self, attr, None)
                 if worker is not None and worker.isRunning():
                     worker.wait()
@@ -4211,6 +4627,11 @@ deleted); 5 delete refused (no terminal); 7 some deletes failed or were skipped.
     parser.add_argument("--include-weak", action="store_true",
                         help="Also delete weak matches (found only by name or substring). By default only "
                              "exact matches (parent template reference) are deleted.")
+    parser.add_argument("--check-usage", action="store_true",
+                        help="Also count the VMs in vApps and vApp templates that use each shadow's parent "
+                             "template (informational; deletes are unaffected). The count is per parent "
+                             "template on the datastore; vApps with no template link cannot be attributed. "
+                             "A failed usage query exits 4 like an incomplete scan.")
     parser.add_argument("--json", action="store_true",
                         help="Print results as JSON on stdout (progress goes to stderr); for scripts and AI agents")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug output during the scan")

@@ -19,6 +19,7 @@ A Python application for managing Shadow VMs in VMware Cloud Director. This tool
 * **Authentication:** Supports API token and username/password authentication to VCD.
 * **Tenant Support:** Ability to specify a tenant or use the system tenant (provider).
 * **Catalog and Datastore Filtering:** Scan for Shadow VMs within a specific catalog and on a particular datastore.
+* **Active Usage (informational):** After a scan, **Scan for Active Usage** (GUI) or `--check-usage` (CLI) counts the VMs in vApps and vApp templates that use each Shadow VM's parent template, in an **Active VMs** column. It changes nothing and does not affect cleanup. The count belongs to the parent template on that datastore (every Shadow VM of that template there shows the same number), and a dash means not assessed. VCD links a vApp to its template only through the `appTemplateId` field, so vApps without it cannot be attributed and counts can be low; vApp-template consumers are matched the same way and are unverified.
 * **Dry Run:** Preview deletion operations without making actual changes.
 * **SSL Verification Control:** Option to skip SSL verification for lab or development environments.
 * **Application Icon:** A custom SVG icon for better visual identification.
@@ -71,7 +72,7 @@ Use the `--cli` flag along with the required arguments. Connection details can c
 ```bash
 python vcd_shadow_cleaner.py --cli --server <vcd_host> --token <api_token> \
     --tenant <tenant_name> --catalog <catalog_name> --datastore <datastore_name> \
-    [--dry-run] [--include-weak] [--json] [--skip-ssl-verify]
+    [--dry-run] [--include-weak] [--check-usage] [--json] [--skip-ssl-verify]
 ```
 
 > [!IMPORTANT]

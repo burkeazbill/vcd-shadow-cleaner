@@ -17,7 +17,7 @@ python vcd_shadow_cleaner.py
 # CLI mode
 python vcd_shadow_cleaner.py --cli --server <vcd_host> --token <api_token> \
     --tenant <tenant_name> --catalog <catalog_name> --datastore <datastore_name> \
-    [--dry-run] [--include-weak] [--json] [--skip-ssl-verify]
+    [--dry-run] [--include-weak] [--check-usage] [--json] [--skip-ssl-verify]
 
 # CLI mode with a saved server profile (created in the GUI; credential from OS keyring)
 python vcd_shadow_cleaner.py --cli --saved-server "<profile_name>" \
@@ -29,7 +29,7 @@ python vcd_shadow_cleaner.py --cli --saved-server "<profile_name>" \
 venv/bin/python -m pytest -q tests
 ```
 
-CLI safety: unless `--dry-run` is given, the CLI prompts "Are you sure?" on the controlling terminal (`_open_tty()`: `/dev/tty`, `CONIN$` on Windows) and requires typing `yes`; stdin is never read for it, and with no terminal it refuses (exit 5). There is deliberately no `--yes`/`--force` bypass flag. It deletes exact matches only unless `--include-weak`. Exit codes: 0 ok, 1 internal/usage, 2 catalog/datastore name not found, 3 auth failed, 4 VCD/network error (incomplete; JSON `complete: false` + `errors`), 5 no terminal to confirm, 7 deletes failed or skipped. `--json` prints machine-readable results on stdout and moves all progress output to stderr. Saved-server credentials are used only to authenticate the shadow-VM scan/cleanup session.
+CLI safety: unless `--dry-run` is given, the CLI prompts "Are you sure?" on the controlling terminal (`_open_tty()`: `/dev/tty`, `CONIN$` on Windows) and requires typing `yes`; stdin is never read for it, and with no terminal it refuses (exit 5). There is deliberately no `--yes`/`--force` bypass flag. It deletes exact matches only unless `--include-weak`. Exit codes: 0 ok, 1 internal/usage, 2 catalog/datastore name not found, 3 auth failed, 4 VCD/network error (incomplete; JSON `complete: false` + `errors`), 5 no terminal to confirm, 7 deletes failed or skipped. `--check-usage` (opt-in, informational) adds `active_usage_count` / `usage_consumers` per shadow to the table and JSON (`usage_checked`); a failed usage query follows the incomplete convention (exit 4, `complete: false`) and never changes what is deleted. `--json` prints machine-readable results on stdout and moves all progress output to stderr. Saved-server credentials are used only to authenticate the shadow-VM scan/cleanup session.
 
 ## Building standalone executables
 
@@ -53,6 +53,8 @@ The entire application lives in a single file: `vcd_shadow_cleaner.py`. Tests li
 
 **`scan_shadow_vms()`** (module-level) takes catalog/datastore names or the identity dicts from discovery, filters template and shadow records client-side by catalog org / datastore / vCenter where the record carries the field (warning otherwise), and returns a `ScanResult` (`shadows`, `counts`, `errors`, `warnings`, `complete`). Each matched `ShadowVM` gets `match_strength`: **exact** (parent reference is a selected template) → **name** (container name, or name prefix) → **substring** (token boundaries `- _ space . ( )` only); longest template name first, other fits in `ambiguous_with`. A shadow whose parent reference points at an unselected template counts as `other_template` and is never name-matched. `scan_sessions()` scans several GUI sessions and keeps partial results when one fails.
 
+**`scan_active_usage()`** (module-level, read-only, informational; `scan_usage_sessions()` runs it per GUI session) fills `ShadowVM.active_usage_count` (None = not assessed, shown as a dash, never 0 after a failure) and `usage_consumers` (up to 5 names) and returns a `UsageResult` (`assessed`, `errors`, `warnings`, `complete`). VCD has no shadow-to-consumer link, so it joins by lineage: the shadow's parent template record has `appTemplateId`; vApps (`adminVApp`) and vApp templates (`adminVAppTemplate`) carry the same field; their VMs (`adminVM`, filtered by datastore, then by vCenter name via `virtualCenter`) are the consumers (the parent template's own VMs are excluded). The shadow's own template uuid is NOT the `appTemplateId`. The count is the parent template's consumer count on that datastore, shared by every shadow of that template there (the GUI group row shows it once, not summed); vApps with no `appTemplateId` cannot be attributed, so counts can be low, and vApp-template consumers are unverified. It never affects deletion.
+
 **`delete_shadow_vms()`** — the one delete loop for CLI and GUI: 3 s pause, stop after 3 consecutive failures or any 401/403. `VCDClient.delete_shadow_vm()` polls a returned task and reports deleted / accepted_unverified / failed / timeout.
 
 **`ShadowVM` / `VAppTemplate`** — plain dataclasses representing API resources.
@@ -62,7 +64,7 @@ The entire application lives in a single file: `vcd_shadow_cleaner.py`. Tests li
 - `FilterPopupDialog` — multi-select filter popup
 - `WorkerThread(QThread)` — background thread for connect/discovery/scan; emits `finished(object)` and `error(str)`
 - `DeleteWorker(QThread)` — runs `delete_shadow_vms()` per VCD instance in parallel
-- `MainWindow(QMainWindow)` — the main GUI window; cascading dropdowns load tenants → catalogs (multi-select) → datastores; results shown as a tree view grouped by parent template, with a Match column. Header/group checkboxes select exact matches only unless "Include weak matches in bulk select" is on; deletion takes only checked rows visible under the filters.
+- `MainWindow(QMainWindow)` — the main GUI window; cascading dropdowns load tenants → catalogs (multi-select) → datastores; results shown as a tree view grouped by parent template, with Match and Active VMs columns; a "Scan for Active Usage" button (between Scan and Cleanup) fills the latter after a scan, and is disabled and cleared on re-scan, session removal and delete. Header/group checkboxes select exact matches only unless "Include weak matches in bulk select" is on; deletion takes only checked rows visible under the filters.
 
 `run_gui(build_only=True)` returns the GUI classes without starting the app (used by the offscreen test).
 
@@ -79,6 +81,7 @@ The entire application lives in a single file: `vcd_shadow_cleaner.py`. Tests li
 | Catalogs / templates | `/api/query?type=adminCatalog\|catalog\|adminVAppTemplate` |
 | Datastores | `/api/query?type=datastore` |
 | Shadow VMs | `/api/query?type=adminShadowVM&filter=datastoreName==<name>` |
+| Active usage | `/api/query?type=adminVAppTemplate` and `adminVApp` (all, for `appTemplateId`), `adminVM&filter=datastoreName==<name>` (pageSize 128), `virtualCenter` |
 | Delete shadow VM | `DELETE <shadow_vm.href>`, then `GET` the task (Location header or task href) until it finishes |
 
 All paginated endpoints use `page` / `pageSize=100` / `sortAsc=name` and page until `total` is reached. Filter values containing filter-syntax characters (`; , ( ) = ! < > ~ *` and quotes) are not sent server-side; those records are filtered client-side.
