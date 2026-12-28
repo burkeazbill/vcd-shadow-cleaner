@@ -71,9 +71,11 @@ The GUI will launch, allowing you to enter your VCD server details, authenticate
 
 A group connects several saved servers at once and restores each one's tenant, catalog and datastore selection, ready to scan.
 
-1. Connect each instance from a **saved server**: pick it under *Saved Server* in the *Add VCD Instance* dialog, or enter new details and click **Save Connection** before **OK**.
-2. Choose **Server Groups > Save as Group…** and enter a name. Entering an existing group's name replaces that group (after a confirmation); that is how a group is updated.
-3. Later, choose **Server Groups > Connect "name"**. **Server Groups > Manage Groups…** renames and deletes groups.
+1. In the *Add VCD Instance* dialog, connect and choose the tenant, catalogs and datastores as usual.
+2. Under **Group**, pick a group or click **New...** to name one, then click **OK**. The instance and its selection are saved in that group. Only saved servers can be in a group, so a new connection is offered to be saved first. Choosing the group again for the same server and tenant updates its selection.
+3. Later, choose **Server Groups > Connect "name"** in the main window.
+
+**Server Groups > Save as Group…** saves all currently connected instances as one group, replacing a group of the same name (after a confirmation). **Server Groups > Manage Groups…** renames and deletes groups.
 
 All servers connect in parallel, with no password prompts. Each login is tried once, so an outdated stored password cannot use up several attempts towards an account lockout. A server that is already connected (same host and tenant) is skipped, and one that fails does not stop the others. Saved catalogs and datastores are found again by id, or else by name within the same tenant or vCenter. Anything missing is reported, and a server left with no catalog or no datastore is not added; the selection is never widened. Groups are stored in `~/.vcd-shadow-cleaner/server_groups.json` (mode 0600), which never contains credentials. A damaged file is reported and left unchanged.
 

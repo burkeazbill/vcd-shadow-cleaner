@@ -662,6 +662,36 @@ def save_server_group(name: str, members: list, overwrite: bool = False) -> dict
     return group
 
 
+def add_server_group_member(name: str, member: dict, profiles: list) -> str:
+    """Put one server in a group, creating the group if needed; other members are kept.
+
+    A member for the same server and org is replaced, so its selection is updated.
+    Returns "created", "added" or "updated".
+    """
+    hosts = {p.get("id"): normalize_host(p.get("server", "")).lower() for p in profiles}
+
+    def same(m):
+        return (m["org"].lower() == member["org"].lower()
+                and (m["saved_server_id"] == member["saved_server_id"]
+                     or hosts.get(m["saved_server_id"], "") == hosts[member["saved_server_id"]]))
+
+    existing = find_server_group(load_server_groups(), name)
+    if existing is None:
+        save_server_group(name, [member])
+        return "created"
+    members, updated = [], False
+    for m in existing["members"]:
+        if not same(m):
+            members.append(m)
+        elif not updated:
+            members.append(member)
+            updated = True
+    if not updated:
+        members.append(member)
+    save_server_group(name, members, overwrite=True)
+    return "updated" if updated else "added"
+
+
 def rename_server_group(group_id: str, new_name: str) -> None:
     new_name = new_name.strip()
     if not new_name:
@@ -3795,6 +3825,7 @@ def run_gui(build_only: bool = False):
             self._selected_profile_id = None    # saved server last chosen in, or saved from, this dialog
             self._connected_profile_id = None   # the one chosen when Connect was pressed
             self._connected_with = None         # connection fields when Connect was pressed
+            self.group_message = ""             # what OK did to a server group, for the log
             self._pending_default_org = default_org
             self._auto_select_all_catalogs = auto_select_catalogs
             self._auto_select_all_datastores = auto_select_datastores
@@ -3933,6 +3964,31 @@ def run_gui(build_only: bool = False):
             ds_widget.setLayout(ds_container)
             sel_form.addRow("Datastore(s):", ds_widget)
 
+            # Server group row: applied on OK, with the selection above
+            group_row = QWidget()
+            group_inner = QHBoxLayout(group_row)
+            group_inner.setContentsMargins(0, 0, 0, 0)
+            self._group_combo = QComboBox()
+            self._group_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._group_combo.setToolTip(
+                "On OK, saves this instance with its tenant, catalogs and datastores in the group.\n"
+                "Connect a whole group at once from Server Groups in the main window.")
+            self._group_combo.addItem("-- No Group --", userData=None)
+            group_inner.addWidget(self._group_combo)
+            self._group_new_btn = QPushButton("New...")
+            self._group_new_btn.setMaximumHeight(26)
+            self._group_new_btn.setStyleSheet("font-size: 11px; padding: 2px 8px;")
+            self._group_new_btn.clicked.connect(self._new_group)
+            group_inner.addWidget(self._group_new_btn)
+            sel_form.addRow("Group:", group_row)
+            try:
+                for g in load_server_groups():
+                    self._group_combo.addItem(g["name"], userData=g["name"])
+            except ServerGroupsError as e:
+                for w in (self._group_combo, self._group_new_btn):
+                    w.setEnabled(False)
+                    w.setToolTip(str(e))
+
             main_layout.addLayout(sel_form)
 
             self._populate_dlg_saved_combo()
@@ -4028,6 +4084,59 @@ def run_gui(build_only: bool = False):
                 saved = dlg.get_saved_entry()
                 self._populate_dlg_saved_combo(select_id=saved.get("id"))
                 self._selected_profile_id = saved.get("id")
+
+        def _new_group(self):
+            name, ok = QInputDialog.getText(self, "New Group", "Group name:")
+            name = name.strip()
+            if not ok or not name:
+                return
+            for i in range(1, self._group_combo.count()):
+                if self._group_combo.itemData(i).strip().casefold() == name.casefold():
+                    self._group_combo.setCurrentIndex(i)
+                    return
+            self._group_combo.addItem(name, userData=name)
+            self._group_combo.setCurrentIndex(self._group_combo.count() - 1)
+
+        def _assign_group(self, session: dict) -> bool:
+            """Save the session in the chosen group, if any. False keeps the dialog open."""
+            name = self._group_combo.currentData()
+            if not name:
+                return True
+            if session["saved_server_id"] is None:
+                if self._connected_with != self._connection_fields():
+                    QMessageBox.warning(
+                        self, "Group", "The connection details were changed after connecting, so this "
+                        "instance cannot be added to a group. Restore them, or cancel and connect again.")
+                    return False
+                reply = QMessageBox.question(
+                    self, "Group", f"Only saved servers can be in a group. Save this connection now "
+                    f"and add it to '{name}'?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return False
+                self._save_dlg_connection()
+                session["saved_server_id"] = self._matching_profile_id()
+                if session["saved_server_id"] is None:
+                    self._status_label.setText("Not added to the group: the connection was not saved.")
+                    return False
+            profiles = _load_saved_servers()
+            members, unsaved = group_members_from_sessions([session], profiles)
+            try:
+                if unsaved:
+                    raise ServerGroupsError("The saved server no longer matches this connection.")
+                outcome = add_server_group_member(name, members[0], profiles)
+            except (ServerGroupsError, ServerGroupExistsError, OSError) as e:
+                QMessageBox.critical(self, "Group", f"The group was not saved:\n{e}")
+                return False
+            label = _session_label(session["server"], session["org"])
+            self.group_message = {
+                "created": f"Created group '{name}' with {label}",
+                "added": f"Added {label} to group '{name}'",
+                "updated": f"Updated {label} in group '{name}'",
+            }[outcome]
+            return True
 
         def _connection_fields(self) -> dict:
             use_token = self._token_check.isChecked()
@@ -4281,7 +4390,10 @@ def run_gui(build_only: bool = False):
                 "datastores": datastores,
                 "saved_server_id": self._matching_profile_id(),
             }
-            self.accept()
+            if self._assign_group(self._session):
+                self.accept()
+            else:
+                self._session = None
 
         def get_session(self):
             return self._session
@@ -5036,6 +5148,8 @@ def run_gui(build_only: bool = False):
                 session = dlg.get_session()
                 if session:
                     self._add_session(session)
+                    if dlg.group_message:
+                        self.log(dlg.group_message)
 
         def _add_session(self, session: dict):
             """Add a connected session to the list (Add VCD Instance and server groups)."""

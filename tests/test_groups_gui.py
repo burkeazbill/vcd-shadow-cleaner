@@ -402,3 +402,112 @@ def test_added_instance_uses_the_same_path(app, gui, window, monkeypatch):
     window._add_vcd_instance()
     assert window.vcd_sessions == [s] and window.scan_btn.isEnabled()
     assert "Configured: vcd1.example / OrgA — 1 catalog(s), 1 datastore(s)" in log(window)
+
+
+# ---- the Group row in the Add VCD Instance dialog ----
+
+def pick_group(dlg, name):
+    i = dlg._group_combo.findData(name)
+    assert i > 0
+    dlg._group_combo.setCurrentIndex(i)
+
+
+def stored(vsc, name):
+    g = vsc.find_server_group(vsc.load_server_groups(), name)
+    return [(m["saved_server_id"], m["org"], names(m["catalogs"]), names(m["datastores"])) for m in g["members"]]
+
+
+def test_no_group_is_the_default_and_saves_nothing(vsc, app, dialog):
+    dialog._dlg_saved_combo.setCurrentIndex(1)
+    dialog_connect(dialog, app)
+    assert dialog_session(dialog) and dialog._group_combo.currentText() == "-- No Group --"
+    assert vsc.load_server_groups() == [] and dialog.group_message == ""
+
+
+def test_new_group_is_created_on_ok_only(vsc, app, dialog, monkeypatch, boxes):
+    dialog._dlg_saved_combo.setCurrentIndex(1)
+    type_text(monkeypatch, " Prod ")
+    dialog._group_new_btn.click()
+    assert dialog._group_combo.currentText() == "Prod" and vsc.load_server_groups() == []
+    dialog_connect(dialog, app)
+    s = dialog_session(dialog)
+    assert dialog.result() == QDialog.DialogCode.Accepted and boxes == []
+    assert stored(vsc, "prod") == [("a", s["org"], names(s["catalogs"]), names(s["datastores"]))]
+    assert "Created group 'Prod'" in dialog.group_message
+
+
+def test_new_group_with_an_existing_name_selects_it(vsc, gui, app, monkeypatch):
+    save_profiles(vsc, profile("a", "vcd1.example"))
+    vsc.save_server_group("Prod", [member("a")])
+    dlg = gui["VCDInstanceDialog"]()
+    type_text(monkeypatch, "PROD")
+    dlg._group_new_btn.click()
+    assert dlg._group_combo.count() == 2 and dlg._group_combo.currentText() == "Prod"
+    dlg.close()
+
+
+def test_adding_and_updating_keeps_the_other_members(vsc):
+    profiles = [profile("a", "vcd1.example"), profile("b", "vcd2.example"), profile("b2", "VCD2.example")]
+    assert vsc.add_server_group_member("G", member("a"), profiles) == "created"
+    assert vsc.add_server_group_member("g", member("b"), profiles) == "added"
+    assert vsc.add_server_group_member("G", member("b", "OrgB"), profiles) == "added"      # another tenant
+    # same host and tenant through another saved server: replaced in place, not duplicated
+    assert vsc.add_server_group_member("G", member("b2", "orga", [SILVER], [DS2]), profiles) == "updated"
+    assert stored(vsc, "G") == [("a", "OrgA", ["Gold"], ["ds1"]), ("b2", "orga", ["Silver"], ["ds2"]),
+                                ("b", "OrgB", ["Gold"], ["ds1"])]
+    assert len(vsc.load_server_groups()) == 1
+
+
+@pytest.mark.parametrize("save", [True, False])
+def test_unsaved_connection_is_offered_to_be_saved(vsc, app, gui, dialog, monkeypatch, boxes, save):
+    def press_save(edit_dialog):
+        edit_dialog._on_save()
+        return QDialog.DialogCode.Accepted
+    monkeypatch.setattr(gui["EditSavedServerDialog"], "exec", press_save)
+    boxes.answer = QMessageBox.StandardButton.Yes if save else QMessageBox.StandardButton.No
+    type_text(monkeypatch, "Prod")
+    dialog._group_new_btn.click()
+    dialog._server_input.setText("vcd2.example")
+    dialog._username_input.setText("admin")
+    dialog._password_input.setText("pw")
+    dialog_connect(dialog, app)
+    s = dialog_session(dialog)
+    assert [b[0] for b in boxes] == ["question"]
+    if save:
+        assert vsc._find_saved_server(s["saved_server_id"])["server"] == "vcd2.example"
+        assert stored(vsc, "Prod")[0][0] == s["saved_server_id"]
+    else:                                                       # the dialog stays open
+        assert s is None and dialog.result() != QDialog.DialogCode.Accepted
+        assert vsc.load_server_groups() == []
+
+
+def test_connection_edited_after_connecting_is_not_grouped(vsc, app, dialog, monkeypatch, boxes):
+    type_text(monkeypatch, "Prod")
+    dialog._group_new_btn.click()
+    dialog._dlg_saved_combo.setCurrentIndex(1)
+    dialog_connect(dialog, app)
+    dialog._server_input.setText("vcd2.example")
+    assert dialog_session(dialog) is None
+    assert [b[0] for b in boxes] == ["warning"] and vsc.load_server_groups() == []
+
+
+def test_damaged_group_file_disables_the_row_but_not_the_dialog(vsc, app, gui, dialog):
+    with open(vsc._server_groups_file(), "w") as f:
+        f.write("{broken")
+    dlg = gui["VCDInstanceDialog"]()
+    assert not dlg._group_combo.isEnabled() and not dlg._group_new_btn.isEnabled()
+    dlg._dlg_saved_combo.setCurrentIndex(1)
+    dialog_connect(dlg, app)
+    assert dialog_session(dlg)["saved_server_id"] == "a"
+    assert open(vsc._server_groups_file()).read() == "{broken"
+    dlg.close()
+
+
+def test_group_assignment_is_logged_by_the_main_window(app, gui, window, monkeypatch):
+    def ok(self):
+        self.group_message = "Added vcd1.example / OrgA to group 'Prod'"
+        return QDialog.DialogCode.Accepted
+    monkeypatch.setattr(gui["VCDInstanceDialog"], "exec", ok)
+    monkeypatch.setattr(gui["VCDInstanceDialog"], "get_session", lambda self: session("a", "vcd1.example"))
+    window._add_vcd_instance()
+    assert "to group 'Prod'" in log(window)
