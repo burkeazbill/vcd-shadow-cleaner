@@ -26,18 +26,20 @@ Usage:
 """
 
 import argparse
+import bisect
 import contextlib
 import sys
 import json
 import logging
 import re
 import tempfile
+import threading
 import urllib3
 import os
 import time
 import uuid
 import base64
-from urllib.parse import quote, urlencode, urljoin
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 try:
     import keyring
@@ -51,7 +53,7 @@ _KEYRING_SERVICE = "vcd-shadow-cleaner"
 
 from dataclasses import dataclass, field
 from typing import Optional, List, Set, Tuple, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -66,6 +68,7 @@ RETRY_STATUSES = frozenset({429, 502, 503, 504})
 GET_MAX_ATTEMPTS = 3                         # GETs only; never retried for POST/DELETE
 RETRY_BACKOFF_SECONDS = 1.0                  # 1 s, 2 s, ... (Retry-After honoured, capped)
 PAGE_SIZE = 100
+USAGE_PAGE_SIZE = 128                        # VCD's maximum query page size (active-usage queries)
 MAX_PAGES = 10000
 
 # ---- Delete behaviour ----
@@ -89,6 +92,21 @@ MATCH_NAME = "name"
 MATCH_SUBSTRING = "substring"
 WEAK_MATCHES = (MATCH_NAME, MATCH_SUBSTRING)
 
+USAGE_MAX_CONSUMERS = 5      # consumer names kept per shadow for the tooltip / JSON
+NOT_ASSESSED = "\u2013"      # shown for an active-usage count that was not assessed
+
+# ---- Deployment history (vApp create events in the VCD audit log) ----
+AUDIT_VAPP_CREATE = "com/vmware/vcloud/event/vapp/create"
+AUDIT_SOURCE_REF = "vapp.sourceVmContainer.ref"
+AUDIT_TEMPLATE_TYPE = "com.vmware.vcloud.entity.vapptemplate"
+AUDIT_PAGE_SIZE = 128                        # the audit log's maximum page size
+DAY_MS = 24 * 60 * 60 * 1000
+DEPLOY_CLOCK_SKEW_MS = 60 * 60 * 1000        # read this far past now, in case the VCD clock is ahead
+DEPLOY_MAX_LOOKBACK_DAYS = 90
+DEPLOY_WORKERS = 4                           # parallel one-day windows per VCD
+DEPLOY_DAYS_DEFAULT = 14
+DEPLOY_DAYS_CHOICES = (7, 14, 30, 45, 90)
+
 
 def _sleep(seconds: float) -> None:
     """Indirection so tests can skip real waiting."""
@@ -97,6 +115,37 @@ def _sleep(seconds: float) -> None:
 
 def _monotonic() -> float:
     return time.monotonic()
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_VCD_TIME_RE = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$")
+
+
+def _utc_iso(ms: int) -> str:
+    """Epoch milliseconds -> '2026-12-20T00:00:00.000Z' (the form VCD's timestamp filter takes)."""
+    return (_EPOCH + timedelta(milliseconds=ms)).strftime("%Y-%m-%dT%H:%M:%S.") + f"{ms % 1000:03d}Z"
+
+
+def _local_time(ms: int) -> datetime:
+    return (_EPOCH + timedelta(milliseconds=ms)).astimezone()
+
+
+def _parse_vcd_time(value) -> int:
+    """VCD timestamp -> epoch milliseconds; no zone means UTC. Raises ValueError when unreadable."""
+    m = _VCD_TIME_RE.match(str(value or "").strip())
+    if not m:
+        raise ValueError(f"unreadable timestamp {value!r}")
+    dt = datetime(*(int(g) for g in m.groups()[:6]), tzinfo=timezone.utc)
+    ms = int((dt - _EPOCH) / timedelta(milliseconds=1)) + int(((m.group(7) or "") + "000")[:3])
+    zone = m.group(8)
+    if zone and zone != "Z":
+        offset = int(zone[1:3]) * 60 + int(zone[-2:])
+        ms -= (1 if zone[0] == "+" else -1) * offset * 60 * 1000
+    return ms
 
 
 def normalize_host(host: Optional[str]) -> str:
@@ -143,6 +192,14 @@ class VCDAuthError(VCDError):
 
 class VCDQueryError(VCDError):
     """A VCD request failed: HTTP error, network error, bad response, or incomplete paging."""
+
+
+class AuditLogForbiddenError(VCDQueryError):
+    """The account may not read the audit log (401/403 on its first query)."""
+
+
+class UsageCancelled(Exception):
+    """A usage scan stopped early because its results are no longer wanted."""
 
 
 # Characters that VCD's query filter syntax may interpret. A name containing one is
@@ -234,23 +291,29 @@ def _load_saved_servers() -> list:
         return []
 
 
-def _persist_saved_servers(servers: list) -> None:
-    """Write servers.json atomically (temp file + rename) with mode 0600."""
+def _write_json_private(path: str, data) -> None:
+    """Write a JSON file in the config directory atomically (temp file + rename) with mode 0600."""
     os.makedirs(_CONFIG_DIR, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=_CONFIG_DIR, prefix=".servers.", suffix=".tmp")
+    prefix = f".{os.path.splitext(os.path.basename(path))[0]}."
+    fd, tmp_path = tempfile.mkstemp(dir=_CONFIG_DIR, prefix=prefix, suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(servers, f, indent=2)
+            json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, _SERVERS_FILE)
+        os.replace(tmp_path, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
         raise
     with contextlib.suppress(OSError):
-        os.chmod(_SERVERS_FILE, 0o600)
+        os.chmod(path, 0o600)
+
+
+def _persist_saved_servers(servers: list) -> None:
+    """Write servers.json atomically with mode 0600."""
+    _write_json_private(_SERVERS_FILE, servers)
 
 
 def _base64_warning_text() -> str:
@@ -508,6 +571,204 @@ def _find_saved_server(name_or_id: str) -> Optional[dict]:
     return None
 
 
+# ---- server groups ----
+#
+# A group remembers saved-server ids plus each one's org, catalog and datastore selection, so
+# the GUI can connect them all at once. Credentials stay with the saved servers.
+
+# The only fields kept from a discovered catalog/datastore (enough to find it again).
+_GROUP_CATALOG_FIELDS = ("name", "href", "id", "org", "orgName")
+_GROUP_DATASTORE_FIELDS = ("name", "href", "id", "vc", "vcName")
+
+
+class ServerGroupsError(Exception):
+    """server_groups.json cannot be read or used; it is left as it is."""
+
+
+class ServerGroupExistsError(Exception):
+    """Another group already has this name (names are compared case-insensitively)."""
+
+
+def _server_groups_file() -> str:
+    return os.path.join(_CONFIG_DIR, "server_groups.json")
+
+
+def _valid_server_group(group) -> bool:
+    if not (isinstance(group, dict) and isinstance(group.get("id"), str) and group["id"]
+            and isinstance(group.get("name"), str) and isinstance(group.get("members"), list)):
+        return False
+    for m in group["members"]:
+        if not (isinstance(m, dict) and isinstance(m.get("saved_server_id"), str)
+                and isinstance(m.get("org"), str)):
+            return False
+        for kind in ("catalogs", "datastores"):
+            if not (isinstance(m.get(kind), list) and all(isinstance(i, dict) for i in m[kind])):
+                return False
+    return True
+
+
+def load_server_groups() -> list:
+    """Return the saved server groups; a missing file means none.
+
+    Raises ServerGroupsError when the file cannot be read or is not a valid group list. Every
+    change below loads first, so a damaged file is reported and never overwritten.
+    """
+    path = _server_groups_file()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            groups = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError) as e:
+        raise ServerGroupsError(f"Cannot read {path}: {e}. Fix or remove the file; "
+                                f"it has not been changed.") from e
+    if not (isinstance(groups, list) and all(_valid_server_group(g) for g in groups)):
+        raise ServerGroupsError(f"{path} is not a valid server group file. Fix or remove it; "
+                                f"it has not been changed.")
+    return groups
+
+
+def find_server_group(groups: list, name: str) -> Optional[dict]:
+    needle = name.strip().casefold()
+    return next((g for g in groups if g["name"].strip().casefold() == needle), None)
+
+
+def save_server_group(name: str, members: list, overwrite: bool = False) -> dict:
+    """Create a group, or replace the one with this name when overwrite is True (its id is kept)."""
+    name = name.strip()
+    if not name:
+        raise ValueError("A group name is required.")
+    if not members:
+        raise ValueError("A group needs at least one server.")
+    groups = load_server_groups()
+    existing = find_server_group(groups, name)
+    if existing is not None and not overwrite:
+        raise ServerGroupExistsError(f"A group named '{existing['name']}' already exists.")
+    group = {
+        "id": existing["id"] if existing else str(uuid.uuid4()),
+        "name": name,
+        "members": [{
+            "saved_server_id": m["saved_server_id"],
+            "org": m["org"],
+            "catalogs": [{k: c.get(k) or "" for k in _GROUP_CATALOG_FIELDS} for c in m["catalogs"]],
+            "datastores": [{k: d.get(k) or "" for k in _GROUP_DATASTORE_FIELDS} for d in m["datastores"]],
+        } for m in members],
+    }
+    if existing is not None:
+        groups[groups.index(existing)] = group
+    else:
+        groups.append(group)
+    _write_json_private(_server_groups_file(), groups)
+    return group
+
+
+def add_server_group_member(name: str, member: dict, profiles: list) -> str:
+    """Put one server in a group, creating the group if needed; other members are kept.
+
+    A member for the same server and org is replaced, so its selection is updated.
+    Returns "created", "added" or "updated".
+    """
+    hosts = {p.get("id"): normalize_host(p.get("server", "")).lower() for p in profiles}
+
+    def same(m):
+        return (m["org"].lower() == member["org"].lower()
+                and (m["saved_server_id"] == member["saved_server_id"]
+                     or hosts.get(m["saved_server_id"], "") == hosts[member["saved_server_id"]]))
+
+    existing = find_server_group(load_server_groups(), name)
+    if existing is None:
+        save_server_group(name, [member])
+        return "created"
+    members, updated = [], False
+    for m in existing["members"]:
+        if not same(m):
+            members.append(m)
+        elif not updated:
+            members.append(member)
+            updated = True
+    if not updated:
+        members.append(member)
+    save_server_group(name, members, overwrite=True)
+    return "updated" if updated else "added"
+
+
+def rename_server_group(group_id: str, new_name: str) -> None:
+    new_name = new_name.strip()
+    if not new_name:
+        raise ValueError("A group name is required.")
+    groups = load_server_groups()
+    group = next((g for g in groups if g["id"] == group_id), None)
+    if group is None:
+        raise ServerGroupsError("The group no longer exists.")
+    clash = find_server_group([g for g in groups if g is not group], new_name)
+    if clash is not None:
+        raise ServerGroupExistsError(f"A group named '{clash['name']}' already exists.")
+    group["name"] = new_name
+    _write_json_private(_server_groups_file(), groups)
+
+
+def delete_server_group(group_id: str) -> None:
+    groups = load_server_groups()
+    _write_json_private(_server_groups_file(), [g for g in groups if g["id"] != group_id])
+
+
+def profile_matches_connection(profile: Optional[dict], conn: dict, stored_token: str = "") -> bool:
+    """True when a connection's server, auth type and username (or token) are the profile's.
+
+    conn: {"server", "auth_type", "username", "token"}. A different stored token means a
+    different login; with no stored token there is nothing to compare.
+    """
+    if not profile:
+        return False
+    if normalize_host(profile.get("server", "")).lower() != normalize_host(conn["server"]).lower():
+        return False
+    auth_type = "token" if profile.get("auth_type") == "token" else "password"
+    if auth_type != conn["auth_type"]:
+        return False
+    if auth_type == "token":
+        return not stored_token or stored_token.strip() == conn["token"]
+    return (profile.get("username") or "").strip() == conn["username"]
+
+
+def _session_label(server: str, org: str) -> str:
+    return f"{server} / {org}"
+
+
+def group_members_from_sessions(sessions: list, profiles: list) -> Tuple[list, List[str]]:
+    """Turn connected GUI sessions into group members.
+
+    Returns (members, labels of sessions that have no matching saved server profile).
+    """
+    by_id = {p.get("id"): p for p in profiles}
+    members, unsaved = [], []
+    for s in sessions:
+        sid = s.get("saved_server_id")
+        profile = by_id.get(sid) if sid else None
+        if profile is None or (normalize_host(profile.get("server", "")).lower()
+                               != normalize_host(s["server"]).lower()):
+            unsaved.append(_session_label(s["server"], s["org"]))
+            continue
+        members.append({"saved_server_id": sid, "org": s["org"],
+                        "catalogs": s["catalogs"], "datastores": s["datastores"]})
+    return members, unsaved
+
+
+def group_member_label(member: dict, profile: Optional[dict]) -> str:
+    """'server / org' for a member; a deleted profile's host comes from the saved hrefs."""
+    server = normalize_host(profile.get("server", "")) if profile else ""
+    if not server:
+        hrefs = (i.get("href") for i in member["catalogs"] + member["datastores"])
+        server = next((h for h in (_href_host(x) for x in hrefs) if h), "unknown server")
+    return _session_label(server, member["org"])
+
+
+def _href_host(href) -> str:
+    try:
+        return urlsplit(str(href or "")).netloc
+    except ValueError:
+        return ""
+
+
 @dataclass
 class ShadowVM:
     """Represents a Shadow VM in VCD."""
@@ -532,6 +793,18 @@ class ShadowVM:
     match_rule: str = ""         # parent_ref | container_name | name_prefix | name_token
     template_href: str = ""      # href of the matched template
     ambiguous_with: List[dict] = field(default_factory=list)
+    # Active usage (scan_active_usage). None = not assessed (never 0 after a failure).
+    # The count is the consumer count of the shadow's parent template on this datastore,
+    # shared by every shadow of that template there; usage_consumers is a short sample.
+    active_usage_count: Optional[int] = None
+    usage_consumers: List[str] = field(default_factory=list)
+    # Deployment history (apply_deploy_history), per parent template across the whole VCD.
+    # deploy_count None = not assessed; 0 only after the log was read completely.
+    deploy_count: Optional[int] = None         # vApps created from the template in deploy_days
+    deploy_days: Optional[int] = None          # the N that deploy_count covers
+    last_deployed_ms: Optional[int] = None     # epoch ms; None with a count = none in the log
+    deploy_log_start_ms: Optional[int] = None  # start of the log coverage; None = log has no events
+    deploy_log_days: Optional[int] = None      # whole days the log covers
 
     @property
     def is_weak(self) -> bool:
@@ -641,11 +914,205 @@ class ScanResult:
         self.warnings.extend(other.warnings)
 
 
+@dataclass
+class UsageResult:
+    """Result of scan_active_usage: how many shadows were assessed, plus errors and warnings."""
+    assessed: int = 0
+    errors: List[dict] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    deploy_histories: dict = field(default_factory=dict)   # server -> DeployHistory
+
+    @property
+    def complete(self) -> bool:
+        return not self.errors
+
+    def extend(self, other: "UsageResult") -> None:
+        self.deploy_histories.update(other.deploy_histories)
+        self.assessed += other.assessed
+        self.errors.extend(other.errors)
+        self.warnings.extend(other.warnings)
+
+
+def format_usage(count: Optional[int]) -> str:
+    """Display text for an active-usage count: the number, or a dash when not assessed."""
+    return NOT_ASSESSED if count is None else str(count)
+
+
+def group_usage(shadows: List["ShadowVM"]) -> Tuple[Optional[int], bool]:
+    """(total, all_assessed) for a group of shadows.
+
+    Every shadow of one template on one datastore carries that template's consumer count,
+    so the total adds each distinct parent template once (not once per shadow). total is
+    None when no shadow was assessed.
+    """
+    seen, total, assessed, missing = set(), 0, False, False
+    for s in shadows:
+        if s.active_usage_count is None:
+            missing = True
+            continue
+        key = (s.vcd_server, s.datastore_name, s.vc_name, _ref_key(s.template_href or s.parent_ref)
+               or s.container_name)
+        if key in seen:
+            continue
+        seen.add(key)
+        total += s.active_usage_count
+        assessed = True
+    return (total if assessed else None), not missing
+
+
+def format_group_usage(shadows: List["ShadowVM"]) -> str:
+    total, complete = group_usage(shadows)
+    if total is None:
+        return NOT_ASSESSED
+    return str(total) if complete else f"{total}+"
+
+
+@dataclass
+class DeployHistory:
+    """One VCD's vApp creations per source template: only the times are kept, not the events."""
+    server: str
+    as_of_ms: int
+    log_start_ms: Optional[int] = None    # None: the log holds no vApp create event at all
+    events: int = 0                       # unique create events read, whatever their source
+    by_template: dict = field(default_factory=dict)   # template uuid -> sorted creation times (ms)
+
+    @property
+    def log_days(self) -> Optional[int]:
+        """Whole days covered by the log, None when it has no events to tell."""
+        return None if self.log_start_ms is None else (self.as_of_ms - self.log_start_ms) // DAY_MS
+
+    @property
+    def deployments(self) -> int:
+        return sum(len(t) for t in self.by_template.values())
+
+    def covers(self, days: int) -> bool:
+        return self.log_start_ms is not None and self.log_start_ms <= self.as_of_ms - days * DAY_MS
+
+    def count(self, template_uuid: str, days: int) -> int:
+        times = self.by_template.get(template_uuid, ())
+        return len(times) - bisect.bisect_left(times, self.as_of_ms - days * DAY_MS)
+
+    def last(self, template_uuid: str) -> Optional[int]:
+        times = self.by_template.get(template_uuid)
+        return times[-1] if times else None
+
+
+def _deploy_key(shadow: ShadowVM) -> str:
+    """The parent template's uuid from the shadow's own reference; '' when it has none.
+
+    A shadow matched by name only has a guessed template, so it is never assessed.
+    """
+    ref = shadow.parent_ref or (shadow.template_href if shadow.match_strength == MATCH_EXACT else "")
+    m = _UUID_RE.search(ref.lower())
+    return m.group(0) if m else ""
+
+
+def _clear_deploys(shadow: ShadowVM) -> None:
+    shadow.deploy_count = shadow.deploy_days = shadow.last_deployed_ms = None
+    shadow.deploy_log_start_ms = shadow.deploy_log_days = None
+
+
+def clear_usage(shadows: List[ShadowVM]) -> None:
+    """Set every active-usage and deployment-history value back to not assessed."""
+    for s in shadows:
+        s.active_usage_count = None
+        s.usage_consumers = []
+        _clear_deploys(s)
+
+
+def apply_deploy_history(shadows: List[ShadowVM], histories: dict, days: int) -> int:
+    """Fill the shadows' deployment fields for the last `days` days; returns how many were assessed.
+
+    Purely local, so changing `days` never needs another fetch. histories: server -> DeployHistory;
+    shadows of a server without one, or with no parent template reference, become not assessed.
+    """
+    assessed = 0
+    for s in shadows:
+        _clear_deploys(s)
+        history = histories.get(s.vcd_server)
+        key = _deploy_key(s)
+        if history is None or not key:
+            continue
+        s.deploy_count = history.count(key, days)
+        s.deploy_days = days
+        s.last_deployed_ms = history.last(key)
+        s.deploy_log_start_ms = history.log_start_ms
+        s.deploy_log_days = history.log_days
+        assessed += 1
+    return assessed
+
+
+def deploy_coverage_notes(histories: dict, days: int) -> List[str]:
+    """One line per VCD whose audit log does not reach back `days` days."""
+    notes = []
+    for server, h in sorted(histories.items()):
+        if h.log_start_ms is None:
+            notes.append(f"{server}: the audit log holds no vApp creation events, so how far back it "
+                         f"goes is unknown")
+        elif not h.covers(days):
+            notes.append(f"{server}: the audit log goes back only {_days_text(h.log_days)} (to "
+                         f"{_local_time(h.log_start_ms):%Y-%m-%d}), so the deploy counts for the last "
+                         f"{days} days cover only that period")
+    return notes
+
+
+def _days_text(n: int) -> str:
+    return f"{n} day" if n == 1 else f"{n} days"
+
+
+def deploys_header(days: int) -> str:
+    return f"Deploys (last {_days_text(days)})"
+
+
+def _last_deployed_text(assessed: bool, last_ms: Optional[int], log_days: Optional[int]) -> str:
+    if not assessed:
+        return NOT_ASSESSED
+    if last_ms is not None:
+        return f"{_local_time(last_ms):%Y-%m-%d}"
+    return f"> {_days_text(log_days)}" if log_days else "none in log"
+
+
+def format_last_deployed(shadow: ShadowVM) -> str:
+    """Local date, '> 45 days' (the log's coverage) when the log has none, or a dash."""
+    return _last_deployed_text(shadow.deploy_count is not None, shadow.last_deployed_ms,
+                               shadow.deploy_log_days)
+
+
+def group_deploys(shadows: List[ShadowVM]) -> Tuple[str, str, float]:
+    """(deploys text, last-deployed text, last-deployed sort value) for a group of shadows.
+
+    Shadows of one template share its count, so each distinct template counts once. The sort
+    value puts not assessed (-2) before no deployment in the log (-1) before any date.
+    """
+    by_template = {(s.vcd_server, _deploy_key(s)): s for s in shadows if s.deploy_count is not None}
+    if not by_template:
+        return NOT_ASSESSED, NOT_ASSESSED, -2.0
+    total = sum(s.deploy_count for s in by_template.values())
+    missing = any(s.deploy_count is None for s in shadows)
+    times = [s.last_deployed_ms for s in by_template.values() if s.last_deployed_ms is not None]
+    last = max(times) if times else None
+    log_days = next(iter(by_template.values())).deploy_log_days
+    return (f"{total}+" if missing else str(total), _last_deployed_text(True, last, log_days),
+            -1.0 if last is None else float(last))
+
+
 def format_error(err) -> str:
     if isinstance(err, dict):
         prefix = f"[{err['server']}] " if err.get("server") else ""
         return prefix + str(err.get("message", err))
     return str(err)
+
+
+def _vapp_create_template(event: dict) -> Optional[str]:
+    """Source template uuid of a successful vApp creation; None for any other source or status."""
+    if str(event.get("eventStatus") or "").upper() != "SUCCESS":
+        return None
+    props = event.get("additionalProperties")
+    ref = props.get(AUDIT_SOURCE_REF) if isinstance(props, dict) else None
+    if not isinstance(ref, dict) or ref.get("type") != AUDIT_TEMPLATE_TYPE:
+        return None
+    m = _UUID_RE.search(str(ref.get("id") or "").lower().rsplit(":", 1)[-1])
+    return m.group(0) if m else None
 
 
 class VCDClient:
@@ -735,8 +1202,9 @@ class VCDClient:
                 stage=stage, target=target, status=resp.status_code,
             )
 
-    def _get_json(self, url: str, *, stage: str, target: str, params=None) -> dict:
-        resp = self._request("GET", url, stage=stage, target=target, params=params)
+    def _get_json(self, url: str, *, stage: str, target: str, params=None,
+                  headers: Optional[dict] = None) -> dict:
+        resp = self._request("GET", url, stage=stage, target=target, params=params, headers=headers)
         self._raise_for_status(resp, stage, target)
         try:
             data = resp.json()
@@ -749,14 +1217,15 @@ class VCDClient:
         return data
 
     def _query_records(self, query_type: str, *, stage: str, target: str,
-                       filters: Optional[List[Tuple[str, str]]] = None) -> List[dict]:
+                       filters: Optional[List[Tuple[str, str]]] = None,
+                       page_size: int = PAGE_SIZE) -> List[dict]:
         """Fetch every record of a typed query, page by page, sorted by name.
 
         Paging continues while fetched < total. A failure on any page raises; a partial
         list is never returned. Filter values with filter-syntax characters are not sent
         (callers filter those records client-side).
         """
-        params = {"type": query_type, "format": "records", "pageSize": PAGE_SIZE, "sortAsc": "name"}
+        params = {"type": query_type, "format": "records", "pageSize": page_size, "sortAsc": "name"}
         fiql = [f"{fld}=={val}" for fld, val in (filters or []) if _fiql_safe(val)]
         if fiql:
             params["filter"] = ";".join(fiql)
@@ -838,24 +1307,30 @@ class VCDClient:
         self.current_org = org
         return True
 
-    def authenticate_with_credentials(self, username: str, password: str, org: str = "system") -> bool:
+    def authenticate_with_credentials(self, username: str, password: str, org: str = "system",
+                                      single_attempt: bool = False) -> bool:
         """
         Authenticate to VCD using username and password.
 
         Tries CloudAPI sessions (VCD 10.x+), then legacy /api/sessions. Returns True on
         success; raises VCDAuthError if both fail, VCDQueryError on network errors.
+        single_attempt sends the password to the legacy endpoint only when CloudAPI is absent
+        on the server, so a wrong password counts once towards an account lockout, not twice.
         """
         try:
             return self._authenticate_cloudapi(username, password, org)
         except VCDAuthError as cloud_err:
             cloud = cloud_err
+        hint = {401: " (check the username and password)",
+                403: " (the account lacks permission or is locked)"}.get(cloud.status, "")
+        if single_attempt and cloud.status not in (404, 405, 406, 501):
+            raise VCDAuthError(f"Login failed: {cloud}{hint}", stage="auth", target="credentials",
+                               status=cloud.status)
         try:
             return self._authenticate_legacy(username, password, org)
         except VCDAuthError as legacy_err:
             legacy = legacy_err
         status = cloud.status if cloud.status is not None else legacy.status
-        hint = {401: " (check the username and password)",
-                403: " (the account lacks permission or is locked)"}.get(cloud.status, "")
         if legacy.not_supported:
             msg = (f"Login failed: {cloud}{hint}. "
                    "Legacy /api/sessions is not available on this server.")
@@ -1170,6 +1645,125 @@ class VCDClient:
             warnings.append(f"datastore '{name}': {unscoped} shadow VM record(s) carry no datastore/"
                             f"vCenter reference, so they could not be scoped to one vCenter; kept")
         return shadows
+
+    # ---- active usage (read-only queries) ----
+
+    def get_template_lineage(self) -> dict:
+        """vApp template uuid -> appTemplateId (the template lineage id), for every vApp template."""
+        records = self._query_records("adminVAppTemplate", stage="usage templates",
+                                      target="all vApp templates", page_size=USAGE_PAGE_SIZE)
+        return {_ref_key(r.get("href")): r.get("appTemplateId") for r in records if r.get("href")}
+
+    def get_vapp_lineage(self) -> dict:
+        """vApp uuid -> appTemplateId (the template lineage it was instantiated from), for every vApp."""
+        records = self._query_records("adminVApp", stage="usage vApps", target="all vApps",
+                                      page_size=USAGE_PAGE_SIZE)
+        return {_ref_key(r.get("href")): r.get("appTemplateId") for r in records if r.get("href")}
+
+    def get_vms_on_datastore(self, datastore_name: str) -> List[dict]:
+        """adminVM records (VMs inside vApps and vApp templates) on one datastore."""
+        records = self._query_records("adminVM", stage="usage VMs", target=f"datastore '{datastore_name}'",
+                                      filters=[("datastoreName", datastore_name)],
+                                      page_size=USAGE_PAGE_SIZE)
+        return [r for r in records if r.get("datastoreName", datastore_name) == datastore_name]
+
+    def get_vcenter_names(self) -> dict:
+        """vCenter uuid -> name, to tell same-named datastores on different vCenters apart."""
+        records = self._query_records("virtualCenter", stage="usage vCenters", target="vCenters")
+        return {_ref_key(r.get("href")): r.get("name") or "" for r in records if r.get("href")}
+
+    # ---- deployment history (audit log, read-only) ----
+
+    def _vapp_create_page(self, *, page: int, page_size: int, sort: str, target: str,
+                          window: Optional[Tuple[int, int]] = None) -> Tuple[List[dict], int]:
+        """One audit-log page of vApp create events: (events, resultTotal).
+
+        Always filtered by event type: an unfiltered audit-log query can take a minute.
+        """
+        stage = "deployment history"
+        fiql = f"eventType=={AUDIT_VAPP_CREATE}"
+        if window:
+            fiql += f";timestamp=ge={_utc_iso(window[0])};timestamp=lt={_utc_iso(window[1])}"
+        data = self._get_json(
+            self._url("/cloudapi/1.0.0/auditTrail"), stage=stage, target=f"{target} (page {page})",
+            params={"page": page, "pageSize": page_size, sort: "timestamp", "filter": fiql},
+            headers=dict(self._get_headers(), Accept=f"application/json;version={self.api_version}"))
+        values = data.get("values") or []
+        try:
+            total = int(data["resultTotal"])
+        except (KeyError, TypeError, ValueError):
+            total = None
+        if total is None or not isinstance(values, list) or not all(isinstance(v, dict) for v in values):
+            raise VCDQueryError(f"{stage} failed for {target}: unexpected response shape",
+                                stage=stage, target=target)
+        return values, total
+
+    @staticmethod
+    def _vapp_create_time(event: dict, target: str) -> int:
+        try:
+            return _parse_vcd_time(event.get("timestamp"))
+        except ValueError as e:
+            raise VCDQueryError(f"deployment history failed for {target}: {e}",
+                                stage="deployment history", target=target) from e
+
+    def get_oldest_vapp_create_time(self) -> Optional[int]:
+        """Time (epoch ms) of the oldest vApp create event in the audit log; None when it has none."""
+        target = "oldest audit event"
+        try:
+            values, total = self._vapp_create_page(page=1, page_size=1, sort="sortAsc", target=target)
+        except VCDQueryError as e:
+            if e.status in (401, 403):
+                raise AuditLogForbiddenError(str(e), stage=e.stage, target=e.target, status=e.status) from e
+            raise
+        if not values:
+            if total:
+                raise VCDQueryError(f"deployment history failed for {target}: {total} event(s) reported, "
+                                    f"none returned", stage="deployment history", target=target)
+            return None
+        return self._vapp_create_time(values[0], target)
+
+    def get_vapp_creates(self, start_ms: int, end_ms: int,
+                         stopped: Optional[Callable[[], bool]] = None) -> dict:
+        """Every vApp create event with start <= time < end, checked for completeness.
+
+        Returns event id -> (time ms, source template uuid), or -> None for an event that is not
+        a successful creation from a vApp template. The unique events must equal the reported
+        total; events sharing a timestamp may repeat or go missing across pages, so a mismatch
+        is re-read in the other order and the reads are combined before it becomes an error.
+        """
+        target = f"{_utc_iso(start_ms)} to {_utc_iso(end_ms)}"
+        seen: dict = {}
+        total = 0
+        for sort in ("sortAsc", "sortDesc", "sortAsc"):
+            total, rows, page, shrunk = 0, 0, 1, False
+            while True:
+                if stopped and stopped():
+                    raise UsageCancelled()
+                values, page_total = self._vapp_create_page(
+                    page=page, page_size=AUDIT_PAGE_SIZE, sort=sort, target=target,
+                    window=(start_ms, end_ms))
+                if page_total < total:   # old events were purged meanwhile, so the pages shifted
+                    shrunk = True
+                    break
+                total = page_total
+                rows += len(values)
+                for event in values:
+                    key = event.get("eventId") or json.dumps(event, sort_keys=True)
+                    template = _vapp_create_template(event)
+                    seen[key] = (self._vapp_create_time(event, target), template) if template else None
+                if rows >= total or not values:
+                    break
+                page += 1
+                if page > MAX_PAGES:
+                    raise VCDQueryError(f"deployment history failed for {target}: more than {MAX_PAGES} pages",
+                                        stage="deployment history", target=target)
+            if shrunk:
+                seen.clear()
+            elif len(seen) == total:
+                return seen
+            _logger.debug("audit log %s: %d unique of %d events; reading again", target, len(seen), total)
+        raise VCDQueryError(f"deployment history failed for {target}: read {len(seen)} unique events, "
+                            f"VCD reports {total}", stage="deployment history", target=target)
 
     # ---- delete ----
 
@@ -1528,7 +2122,560 @@ def scan_sessions(sessions: list) -> ScanResult:
     return combined
 
 
-def print_shadow_vm_table(shadows: List[ShadowVM]):
+def scan_active_usage(client: VCDClient, shadows: List[ShadowVM], vcd_server: str = "",
+                      cancel=None) -> UsageResult:
+    """Count the VMs that currently use each shadow's parent template. Read-only, informational.
+
+    Sets shadow.active_usage_count and shadow.usage_consumers in place. Shadows not assessed
+    (a query failed, no parent template, no template lineage) stay at None: never 0.
+
+    How: vApps and vApp templates carry appTemplateId, the id of the template lineage they
+    came from. A shadow's parent template (its template_href) has that id too. The consumers
+    are the adminVM records on the shadow's datastore (and vCenter) whose vApp, or whose vApp
+    template other than the parent itself, has the same appTemplateId. VCD has no direct
+    shadow-to-consumer link, so:
+      - the count belongs to the parent template on that datastore, and every shadow of that
+        template there shows the same number (it is not per individual shadow);
+      - a vApp or vApp template with no appTemplateId cannot be attributed, so counts can be
+        low; template-VM consumers share the lineage id but their source link is unverified.
+
+    cancel: a threading.Event; once set, UsageCancelled is raised before the next query.
+    """
+    result = UsageResult()
+    for s in shadows:
+        s.active_usage_count = None
+        s.usage_consumers = []
+
+    def record_error(e: VCDError):
+        err = e.to_dict()
+        err["server"] = vcd_server
+        result.errors.append(err)
+
+    targets = []
+    no_parent = no_ds = 0
+    for s in shadows:
+        key = _ref_key(s.template_href or s.parent_ref)
+        if not key:
+            no_parent += 1
+        elif not s.datastore_name:
+            no_ds += 1
+        else:
+            targets.append((s, key))
+    if no_parent:
+        result.warnings.append(f"{no_parent} shadow VM(s) have no parent template reference; "
+                               f"active usage not assessed")
+    if no_ds:
+        result.warnings.append(f"{no_ds} shadow VM(s) have no datastore name; active usage not assessed")
+    if not targets:
+        return result
+
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise UsageCancelled()
+
+    try:
+        check_cancel()
+        templates = client.get_template_lineage()
+        check_cancel()
+        vapps = client.get_vapp_lineage()
+    except VCDError as e:
+        record_error(e)
+        return result
+
+    vms_by_ds: dict = {}
+    for ds in sorted({s.datastore_name for s, _ in targets}):
+        check_cancel()
+        try:
+            vms_by_ds[ds] = client.get_vms_on_datastore(ds)
+        except VCDError as e:
+            record_error(e)
+
+    vc_names: Optional[dict] = None
+    vc_failed = False
+    if any(s.vc_name for s, _ in targets) and any(vm.get("vc") for vms in vms_by_ds.values() for vm in vms):
+        try:
+            vc_names = client.get_vcenter_names()
+        except VCDError as e:
+            record_error(e)
+            vc_failed = True
+
+    def lineage_of(vm: dict, parent_key: str) -> Optional[str]:
+        container = vm.get("container") or ""
+        key = _ref_key(container)
+        if "/vapptemplate/" in container.lower():
+            return None if key == parent_key else templates.get(key)
+        return vapps.get(key)
+
+    cache: dict = {}
+
+    def consumers(ds: str, vc_name: str, parent_key: str, lineage: str) -> Tuple[int, List[str]]:
+        ck = (ds, vc_name, parent_key)
+        if ck in cache:
+            return cache[ck]
+        count, names = 0, []
+        for vm in vms_by_ds[ds]:
+            if str(vm.get("isDeleted")).lower() == "true":
+                continue
+            if vc_name and vc_names and vm.get("vc"):
+                seen_vc = vc_names.get(_ref_key(vm["vc"]))
+                if seen_vc and seen_vc != vc_name:
+                    continue
+            if lineage_of(vm, parent_key) != lineage:
+                continue
+            count += 1
+            if len(names) < USAGE_MAX_CONSUMERS:
+                where = vm.get("containerName") or ""
+                label = f"{where} / {vm.get('name', '')}" if where else (vm.get("name") or "")
+                names.append(f"{label} (template)" if "/vapptemplate/" in (vm.get("container") or "").lower()
+                             else label)
+        cache[ck] = (count, names)
+        return cache[ck]
+
+    no_lineage = 0
+    for s, parent_key in targets:
+        if s.datastore_name not in vms_by_ds or (s.vc_name and vc_failed):
+            continue
+        lineage = templates.get(parent_key)
+        if not lineage:
+            no_lineage += 1
+            continue
+        s.active_usage_count, s.usage_consumers = consumers(s.datastore_name, s.vc_name, parent_key, lineage)
+        s.usage_consumers = list(s.usage_consumers)
+        result.assessed += 1
+    if no_lineage:
+        result.warnings.append(f"{no_lineage} shadow VM(s): the parent template has no appTemplateId in "
+                               f"VCD, so its users cannot be found; active usage not assessed")
+
+    unlinked = sum(1 for vms in vms_by_ds.values() for vm in vms
+                   if not lineage_of(vm, "") and str(vm.get("isDeleted")).lower() != "true")
+    if unlinked:
+        result.warnings.append(f"{unlinked} VM(s) on the scanned datastores sit in vApps or vApp templates "
+                               f"with no template link (appTemplateId); any that use a shadow are not "
+                               f"counted, so counts may be low")
+    return result
+
+
+def split_windows(start_ms: int, end_ms: int, size_ms: int = DAY_MS) -> List[Tuple[int, int]]:
+    """Consecutive half-open [from, to) windows covering start to end: no gap, no overlap."""
+    return [(a, min(a + size_ms, end_ms)) for a in range(start_ms, end_ms, size_ms)]
+
+
+def read_deploy_history(client: VCDClient, vcd_server: str = "", *,
+                        on_progress: Optional[Callable[[int, int], None]] = None,
+                        cancel=None) -> DeployHistory:
+    """Read a VCD's vApp creations per source template from its audit log. Read-only.
+
+    Starts at the oldest create event in the log (at most DEPLOY_MAX_LOOKBACK_DAYS ago) and
+    reads one-day windows, DEPLOY_WORKERS at a time. on_progress(days done, days total) is
+    called from worker threads. cancel is a threading.Event: once set, no new request starts
+    and UsageCancelled is raised. Any failure raises (AuditLogForbiddenError when the account
+    may not read the audit log, else VCDQueryError); a partial history is never returned.
+
+    Limits: the source is per template across the whole VCD (these events carry no datastore);
+    it reaches back only as far as VCD keeps events; VMs added from a template to an existing
+    vApp are not counted; a tenant login may see only its own organization's events.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    failed = threading.Event()
+
+    def stopped() -> bool:
+        return failed.is_set() or (cancel is not None and cancel.is_set())
+
+    if stopped():
+        raise UsageCancelled()
+    now = _now_ms()
+    history = DeployHistory(server=vcd_server, as_of_ms=now)
+    oldest = client.get_oldest_vapp_create_time()
+    if oldest is None:
+        return history
+    history.log_start_ms = max(oldest, now - DEPLOY_MAX_LOOKBACK_DAYS * DAY_MS)
+    windows = split_windows(history.log_start_ms, now + DEPLOY_CLOCK_SKEW_MS)
+    if not windows:
+        raise VCDQueryError(f"deployment history failed: the oldest event ({_utc_iso(oldest)}) is later than "
+                            f"this computer's clock", stage="deployment history", target="audit log")
+    history.log_start_ms = min(history.log_start_ms, now)
+    if on_progress:
+        on_progress(0, len(windows))
+
+    events: dict = {}
+    error: Optional[Exception] = None
+    with ThreadPoolExecutor(max_workers=DEPLOY_WORKERS) as executor:
+        futures = [executor.submit(client.get_vapp_creates, a, b, stopped) for a, b in windows]
+        for done, future in enumerate(as_completed(futures), 1):
+            try:
+                events.update(future.result())
+            except Exception as e:
+                failed.set()     # windows not started yet stop at once
+                if error is None or isinstance(error, UsageCancelled):
+                    error = e
+                continue
+            if on_progress and error is None:
+                on_progress(done, len(windows))
+    if error is not None:
+        raise error
+
+    history.events = len(events)
+    for item in events.values():
+        if item is not None:
+            history.by_template.setdefault(item[1], []).append(item[0])
+    for times in history.by_template.values():
+        times.sort()
+    return history
+
+
+class _UsageProgress:
+    """Adds up the progress of every VCD's usage scan and reports it as (done, total, text).
+
+    One unit per day of audit log plus one per VCD for its active-VM count. total is 0 (unknown)
+    until every VCD knows its number of days. Thread-safe; reports are in order.
+    """
+
+    def __init__(self, servers: List[str], report: Optional[Callable[[int, int, str], None]]):
+        import threading
+        self._lock = threading.Lock()
+        self._report = report
+        self._days: dict = {s: (0, None) for s in servers}   # server -> (done, total or None)
+        self._reading = list(servers)
+        self._counting = list(servers)
+
+    def days(self, server: str, done: int, total: int) -> None:
+        with self._lock:
+            self._days[server] = (done, total)
+            self._emit()
+
+    def history_done(self, server: str) -> None:
+        with self._lock:
+            total = self._days[server][1] or 0
+            self._days[server] = (total, total)   # also after a failure: nothing more will come
+            self._reading.remove(server)
+            self._emit()
+
+    def active_done(self, server: str) -> None:
+        with self._lock:
+            self._counting.remove(server)
+            self._emit()
+
+    def _emit(self) -> None:
+        if not self._report:
+            return
+        known = all(t is not None for _, t in self._days.values())
+        total = sum(t for _, t in self._days.values()) + len(self._days) if known else 0
+        done = sum(d for d, _ in self._days.values()) + len(self._days) - len(self._counting) if known else 0
+        self._report(done, total, self._text())
+
+    def _text(self) -> str:
+        if self._reading:
+            parts = [(s,) + self._days[s] for s in self._reading]
+            if len(parts) > 3:
+                return (f"Reading deployment history: {len(parts)} VCDs "
+                        f"{sum(d for _, d, _t in parts)}/{sum(t or 0 for *_s, t in parts)} days")
+            return "Reading deployment history: " + ", ".join(
+                f"{s} {d}/{t} days" if t is not None else s for s, d, t in parts)
+        if self._counting:
+            return "Counting active VMs: " + ", ".join(self._counting)
+        return "Usage scan finished"
+
+
+def scan_usage_sessions(sessions: list, shadows: List[ShadowVM], *,
+                        on_progress: Optional[Callable[[int, int, str], None]] = None,
+                        cancel=None) -> UsageResult:
+    """Scan active usage and deployment history for each VCD session's shadows (GUI and CLI).
+
+    All VCDs run in parallel, and so do the two scans of each VCD. They fail independently: a
+    failure is recorded in errors and leaves only its own values at None; no permission to read
+    the audit log is a warning. Active VM counts are set on the shadows; the histories come back
+    in result.deploy_histories, for apply_deploy_history() with the wanted number of days.
+    on_progress(done, total, text) is called from worker threads (total 0 = not known yet).
+    cancel is a threading.Event; a cancelled scan returns an incomplete result.
+    """
+    from collections import defaultdict
+    from concurrent.futures import ThreadPoolExecutor
+
+    combined = UsageResult()
+    clear_usage(shadows)
+    by_server: dict = defaultdict(list)
+    for s in shadows:
+        by_server[s.vcd_server].append(s)
+    clients = {sess["server"]: sess["client"] for sess in sessions}
+
+    def failure(server: str, e: Exception, stage: str) -> dict:
+        err = e.to_dict() if isinstance(e, VCDError) else {
+            "type": type(e).__name__, "stage": stage, "target": server, "http_status": None,
+            "message": "cancelled" if isinstance(e, UsageCancelled) else str(e)}
+        err["server"] = server
+        return err
+
+    jobs = []
+    for server, group in by_server.items():
+        client = clients.get(server)
+        if client is None:
+            combined.errors.append({"type": "UsageError", "stage": "usage", "target": server,
+                                    "http_status": None, "server": server,
+                                    "message": f"no connected session for '{server}'"})
+        else:
+            jobs.append((server, client, group))
+    if not jobs:
+        return combined
+    progress = _UsageProgress([server for server, _, _ in jobs], on_progress)
+
+    def active_usage(server, client, group) -> UsageResult:
+        try:
+            return scan_active_usage(client, group, server, cancel=cancel)
+        finally:
+            progress.active_done(server)
+
+    def deploy_history(server, client, group) -> UsageResult:
+        result = UsageResult()
+        try:
+            unlinked = sum(1 for s in group if not _deploy_key(s))
+            if unlinked:
+                result.warnings.append(f"{server}: {unlinked} shadow VM(s) have no parent template reference; "
+                                       f"deployment history not assessed")
+            if unlinked == len(group):
+                return result
+            history = read_deploy_history(client, server, cancel=cancel,
+                                          on_progress=lambda done, total: progress.days(server, done, total))
+            result.deploy_histories[server] = history
+            if history.events and not history.by_template:
+                result.warnings.append(f"{server}: none of the {history.events} vApp creation(s) in the audit "
+                                       f"log names a source template")
+        except AuditLogForbiddenError as e:
+            result.warnings.append(f"{server}: no permission to read the audit log (HTTP {e.status}); "
+                                   f"deployment history not assessed")
+        finally:
+            progress.history_done(server)
+        return result
+
+    with ThreadPoolExecutor(max_workers=2 * len(jobs)) as executor:
+        futures = [(server, stage, executor.submit(fn, server, client, group))
+                   for server, client, group in jobs
+                   for stage, fn in (("usage", active_usage), ("deployment history", deploy_history))]
+        for server, stage, future in futures:
+            try:
+                combined.extend(future.result())
+            except Exception as e:
+                combined.errors.append(failure(server, e, stage))
+    return combined
+
+
+GROUP_CONNECTED = "connected"
+GROUP_SKIPPED = "skipped"      # already connected
+GROUP_FAILED = "failed"
+
+
+@dataclass
+class GroupMemberResult:
+    """What happened to one member of a group connect."""
+    label: str
+    status: str
+    message: str = ""
+    session: Optional[dict] = None                      # set only when connected
+    missing: List[str] = field(default_factory=list)    # saved selections not restored
+    notes: List[str] = field(default_factory=list)
+
+
+@dataclass
+class GroupMemberJob:
+    """One member ready to connect, or already decided (result set) without contacting it."""
+    label: str
+    member: dict
+    profile: Optional[dict] = None
+    credential: str = field(default="", repr=False)
+    result: Optional[GroupMemberResult] = None
+
+
+class _GroupLogin:
+    """Shared by members that use the same login: they sign in one at a time, and once VCD
+    rejects it the others don't send it again (each rejection counts towards a lockout)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rejected = False
+
+
+def match_selection(stored: List[dict], available: List[dict], kind: str) -> Tuple[List[dict], List[str], List[str]]:
+    """Find each stored catalog/datastore among those the server returned now.
+
+    kind is "catalog" or "datastore". Returns (matched, missing, notes); matched holds the
+    server's current entries. An href/id match wins; otherwise the name must match within the
+    same org (catalog) or vCenter (datastore), and must be unique there. Anything else is
+    missing, so the result is never more than what was stored.
+    """
+    if kind == "catalog":
+        scope, scope_name = (("org", "org"), ("orgName", "orgName")), "orgName"
+    else:
+        scope, scope_name = (("vc", "vc"), ("vcName", "vcName")), "vcName"
+
+    def refs(item):
+        return {_ref_key(item.get(k)) for k in ("href", "id")} - {""}
+
+    matched, missing, notes, used = [], [], [], set()
+    for want in stored:
+        where = want.get(scope_name) or ""
+        label = f"{kind} '{want.get('name') or '?'}'" + (f" ({where})" if where else "")
+        want_refs = refs(want)
+        hits = [i for i, a in enumerate(available) if want_refs & refs(a)][:1]
+        if not hits and want.get("name"):
+            hits = [i for i, a in enumerate(available)
+                    if a.get("name") == want["name"] and _scope_check(a, want, scope)]
+            if len(hits) == 1:
+                notes.append(f"{label} was matched by name (its id changed)")
+        if not hits:
+            missing.append(f"{label} was not found")
+        elif len(hits) > 1:
+            missing.append(f"{label} matches {len(hits)} entries by name")
+        elif hits[0] not in used:
+            used.add(hits[0])
+            matched.append(available[hits[0]])
+    return matched, missing, notes
+
+
+def plan_group_connect(group: dict, profiles: list, sessions: list,
+                       get_credential: Callable[[str], str]) -> List[GroupMemberJob]:
+    """Decide what to do with each member, reading credentials; contacts no server.
+
+    Members that are already connected, or have no profile or credential, get a result here.
+    """
+    by_id = {p.get("id"): p for p in profiles}
+    connected = {(normalize_host(s["server"]).lower(), s["org"].lower()) for s in sessions}
+    jobs = []
+    for member in group["members"]:
+        profile = by_id.get(member["saved_server_id"])
+        job = GroupMemberJob(group_member_label(member, profile), member, profile)
+        jobs.append(job)
+        if profile is None:
+            job.result = GroupMemberResult(job.label, GROUP_FAILED, "its saved server no longer exists")
+            continue
+        host = normalize_host(profile.get("server", ""))
+        if (host.lower(), member["org"].lower()) in connected:
+            job.result = GroupMemberResult(job.label, GROUP_SKIPPED,
+                                           "already connected; its current selection was kept")
+            continue
+        if not host:
+            job.result = GroupMemberResult(job.label, GROUP_FAILED, "its saved server has no address")
+            continue
+        if profile.get("auth_type") != "token" and not (profile.get("username") or "").strip():
+            job.result = GroupMemberResult(job.label, GROUP_FAILED, "its saved server has no username")
+            continue
+        job.credential = get_credential(member["saved_server_id"])
+        if not job.credential:
+            job.result = GroupMemberResult(job.label, GROUP_FAILED,
+                                           "no stored credential for its saved server")
+    return jobs
+
+
+def _connect_group_member(job: GroupMemberJob, login: _GroupLogin,
+                          cancel: Optional[threading.Event]) -> GroupMemberResult:
+    """Log in (once), switch to the member's org and restore its selection. Never raises."""
+    profile, member, org = job.profile, job.member, job.member["org"] or "system"
+    client = None
+    session = None
+
+    def check_cancelled():
+        if cancel is not None and cancel.is_set():
+            raise VCDError("cancelled")
+
+    def failed(message, **kw):
+        return GroupMemberResult(job.label, GROUP_FAILED, message, **kw)
+
+    try:
+        client = VCDClient(profile["server"], verify_ssl=not profile.get("skip_ssl_verify", True))
+        with login.lock:
+            check_cancelled()
+            if login.rejected:
+                return failed("not attempted: the same login was just rejected for another server in the group")
+            try:
+                # Like the Add VCD Instance dialog: log in as provider, then select the org.
+                if profile.get("auth_type") == "token":
+                    client.authenticate_with_token(job.credential.strip(), "system")
+                else:
+                    client.authenticate_with_credentials(profile["username"].strip(), job.credential,
+                                                         "system", single_attempt=True)
+            except VCDAuthError:
+                login.rejected = True
+                raise
+        if org.lower() != "system":
+            check_cancelled()
+            if not any((o.get("name") or "").lower() == org.lower() for o in client.get_organizations()):
+                return failed(f"organization '{org}' was not found")
+        client.switch_to_org(org)
+        check_cancelled()
+        catalogs, missing, notes = match_selection(member["catalogs"], client.get_catalogs(org), "catalog")
+        check_cancelled()
+        datastores, ds_missing, ds_notes = match_selection(member["datastores"], client.get_datastores(),
+                                                           "datastore")
+        missing += ds_missing
+        notes += ds_notes
+        none = [k for k, found in (("catalogs", catalogs), ("datastores", datastores)) if not found]
+        if none:
+            return failed(f"none of its saved {' or '.join(none)} could be restored", missing=missing)
+        session = {"server": client.host, "org": org, "client": client, "catalogs": catalogs,
+                   "datastores": datastores, "saved_server_id": member["saved_server_id"]}
+        return GroupMemberResult(job.label, GROUP_CONNECTED, session=session, missing=missing, notes=notes)
+    except Exception as e:
+        return failed(str(e) or type(e).__name__)
+    finally:
+        if session is None and client is not None:
+            client.disconnect()
+
+
+def connect_server_group(jobs: List[GroupMemberJob],
+                         cancel: Optional[threading.Event] = None) -> List[GroupMemberResult]:
+    """Connect the planned members in parallel; results are in member order.
+
+    One member's failure never affects the others. The caller owns the returned sessions.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    logins = {}
+
+    def login_for(job):
+        p = job.profile
+        key = (normalize_host(p["server"]).lower(), p.get("auth_type") == "token",
+               (p.get("username") or "").strip().lower(), job.credential)
+        return logins.setdefault(key, _GroupLogin())
+
+    todo = [j for j in jobs if j.result is None]
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, len(todo))) as executor:
+            futures = {id(j): executor.submit(_connect_group_member, j, login_for(j), cancel) for j in todo}
+            return [j.result if j.result is not None else futures[id(j)].result() for j in jobs]
+    finally:
+        for j in jobs:
+            j.credential = ""
+
+
+def format_group_summary(name: str, results: List[GroupMemberResult]) -> str:
+    """Text for the summary dialog, or "" when every member connected with its full selection."""
+    not_connected = [r for r in results if r.status != GROUP_CONNECTED]
+    partial = [r for r in results if r.status == GROUP_CONNECTED and r.missing]
+    if not not_connected and not partial:
+        return ""
+
+    def missing_lines(r):
+        lines = [f"    {m}" for m in r.missing[:10]]
+        if len(r.missing) > 10:
+            lines.append(f"    ... and {len(r.missing) - 10} more")
+        return lines
+
+    lines = [f"Connected {len(results) - len(not_connected)} of {len(results)} server(s) in '{name}'."]
+    for title, status in (("Failed:", GROUP_FAILED), ("Skipped:", GROUP_SKIPPED)):
+        rows = [r for r in not_connected if r.status == status]
+        if rows:
+            lines += ["", title]
+            for r in rows:
+                lines += [f"- {r.label}: {r.message}"] + missing_lines(r)
+    if partial:
+        lines += ["", "Connected, but part of the saved selection is missing:"]
+        for r in partial:
+            lines += [f"- {r.label}"] + missing_lines(r)
+    return "\n".join(lines)
+
+
+def print_shadow_vm_table(shadows: List[ShadowVM], show_usage: bool = False,
+                          usage_days: int = DEPLOY_DAYS_DEFAULT):
     """Print Shadow VMs in ASCII table format."""
     if not shadows:
         print("\nNo Shadow VMs found matching the criteria.")
@@ -1545,6 +2692,10 @@ def print_shadow_vm_table(shadows: List[ShadowVM]):
         ("Org", lambda s: s.org_name),
         ("Datastore", lambda s: s.datastore_name),
     ]
+    if show_usage:
+        cols += [("Active VMs", lambda s: format_usage(s.active_usage_count)),
+                 (deploys_header(usage_days), lambda s: format_usage(s.deploy_count)),
+                 ("Last deployed", format_last_deployed)]
     widths = [max(len(title), max(len(str(fn(s) or "")) for s in shadows)) for title, fn in cols]
     total_width = sum(widths) + 3 * len(cols) + 1
 
@@ -1644,7 +2795,44 @@ def _shadow_json(s: ShadowVM) -> dict:
         "match_rule": s.match_rule,
         "parent_ref": s.parent_ref,
         "ambiguous_with": s.ambiguous_with,
+        "active_usage_count": s.active_usage_count,
+        "usage_consumers": s.usage_consumers,
+        "deploy_count": s.deploy_count,
+        "deploy_days": s.deploy_days,
+        "last_deployed": None if s.last_deployed_ms is None else _utc_iso(s.last_deployed_ms),
+        "deploy_log_start": None if s.deploy_log_start_ms is None else _utc_iso(s.deploy_log_start_ms),
     }
+
+
+def _usage_days(value: str) -> int:
+    """argparse type for --usage-days."""
+    try:
+        days = int(value)
+    except ValueError:
+        days = 0
+    if not 1 <= days <= DEPLOY_MAX_LOOKBACK_DAYS:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a whole number of days from 1 to {DEPLOY_MAX_LOOKBACK_DAYS}")
+    return days
+
+
+def _stderr_progress() -> Callable[[int, int, str], None]:
+    """Progress printer for the CLI: one rewritten line on a terminal, else a line per 10%."""
+    tty = sys.stderr.isatty()
+    state = {"step": None, "width": 0}
+
+    def report(done: int, total: int, text: str) -> None:
+        finished = bool(total) and done >= total
+        if tty:
+            print("\r" + text.ljust(state["width"]), end="\n" if finished else "", file=sys.stderr, flush=True)
+            state["width"] = len(text)
+            return
+        step = (done * 10 // total) if total else -1
+        if step != state["step"] or finished:
+            state["step"] = step
+            print(text, file=sys.stderr, flush=True)
+
+    return report
 
 
 def _run_migrate_credentials(args, emit_json) -> int:
@@ -1857,6 +3045,21 @@ def run_cli(args):
             scan = scan_shadow_vms(client, cats, dss, vcd_server=args.server, debug=args.debug)
         scan.warnings[:0] = warnings
         shadows = scan.shadows
+
+        # Opt-in, informational: how many VMs use each shadow's parent template, and how often it
+        # was deployed. A failed query leaves its values unassessed and follows the incomplete
+        # convention (exit 4).
+        usage_days = getattr(args, "usage_days", None) or DEPLOY_DAYS_DEFAULT
+        check_usage = bool(getattr(args, "check_usage", False))
+        usage = None
+        if check_usage and scan.complete and shadows:
+            with contextlib.redirect_stdout(info):
+                usage = scan_usage_sessions([{"server": args.server, "client": client}], shadows,
+                                            on_progress=_stderr_progress())
+            apply_deploy_history(shadows, usage.deploy_histories, usage_days)
+            scan.warnings.extend(usage.warnings)
+            scan.warnings.extend(deploy_coverage_notes(usage.deploy_histories, usage_days))
+            scan.errors.extend(usage.errors)
         for w in scan.warnings:
             print(f"WARNING: {w}", file=sys.stderr)
 
@@ -1879,6 +3082,8 @@ def run_cli(args):
             "complete": scan.complete,
             "errors": scan.errors,
             "warnings": scan.warnings,
+            "usage_checked": usage is not None,
+            "usage_days": usage_days if usage is not None else None,
             "counts": scan.counts,
             "count": len(shadows),
             "delete_candidates": len(to_delete),
@@ -1886,7 +3091,7 @@ def run_cli(args):
         }
 
         if not as_json:
-            print_shadow_vm_table(shadows)
+            print_shadow_vm_table(shadows, show_usage=usage is not None, usage_days=usage_days)
             c = scan.counts
             print(f"Matches: {c['exact']} exact, {c['weak']} weak (name/substring); "
                   f"{c['other_template']} shadow VM(s) belong to other templates; {c['unmatched']} unmatched")
@@ -1894,7 +3099,8 @@ def run_cli(args):
         if not scan.complete:
             for e in scan.errors:
                 print(f"ERROR: {format_error(e)}", file=sys.stderr)
-            print("ERROR: Scan incomplete; results may be missing. Nothing will be deleted.", file=sys.stderr)
+            print("ERROR: Scan incomplete (or the usage check failed); results may be missing. "
+                  "Nothing will be deleted.", file=sys.stderr)
             if as_json:
                 emit_json(payload)
             return EXIT_VCD
@@ -1991,7 +3197,7 @@ def run_gui(build_only: bool = False):
             QMessageBox, QCheckBox, QTextEdit, QHeaderView,
             QFrame, QListWidget, QListWidgetItem,
             QDialog, QDialogButtonBox, QAbstractItemView, QMenu,
-            QFileDialog, QSizePolicy
+            QFileDialog, QSizePolicy, QInputDialog
         )
         from PySide6.QtCore import (
             Qt, QThread, Signal, QSortFilterProxyModel, QModelIndex
@@ -2015,8 +3221,13 @@ def run_gui(build_only: bool = False):
     COL_VCD = 5
     COL_ORG = 6
     COL_MATCH = 7
+    COL_USAGE = 8
+    COL_DEPLOYS = 9
+    COL_LAST_DEPLOYED = 10
+    USAGE_COLUMNS = (COL_USAGE, COL_DEPLOYS, COL_LAST_DEPLOYED)
+    SORT_ROLE = Qt.ItemDataRole.UserRole + 3     # numeric sort value of a Last deployed group cell
     COLUMN_HEADERS = ["", "Parent Template", "Catalog", "Shadow VMs", "Datastore", "VCD Instance", "Org",
-                      "Match"]
+                      "Match", "Active VMs", deploys_header(DEPLOY_DAYS_DEFAULT), "Last deployed"]
     FILTERABLE_COLUMNS = {COL_CATALOG, COL_TEMPLATE, COL_DATASTORE, COL_VCD, COL_ORG, COL_MATCH}
 
     class ColumnFilterProxyModel(QSortFilterProxyModel):
@@ -2112,8 +3323,9 @@ def run_gui(build_only: bool = False):
                     self.result_set.add(item.text())
             self.accept()
 
-    SORTABLE_COLUMNS = {COL_TEMPLATE, COL_CATALOG, COL_VMNAME, COL_DATASTORE, COL_VCD, COL_ORG, COL_MATCH}
-    NUMERIC_COLUMNS = {COL_VMNAME}
+    SORTABLE_COLUMNS = {COL_TEMPLATE, COL_CATALOG, COL_VMNAME, COL_DATASTORE, COL_VCD, COL_ORG, COL_MATCH,
+                        *USAGE_COLUMNS}
+    NUMERIC_COLUMNS = {COL_VMNAME, COL_USAGE, COL_DEPLOYS}
 
     class FilterHeaderView(QHeaderView):
         """Header view with a select-all checkbox in col 0, left-click sort, and right-click filters."""
@@ -2475,6 +3687,110 @@ def run_gui(build_only: bool = False):
                 _persist_saved_servers(servers)
                 self._refresh_list()
 
+    class ManageServerGroupsDialog(QDialog):
+        """List, rename and delete server groups."""
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setWindowTitle("Manage Server Groups")
+            self.setMinimumSize(500, 360)
+            self._groups = []
+
+            layout = QVBoxLayout(self)
+            layout.addWidget(QLabel("Server Groups:"))
+            self._list = QListWidget()
+            self._list.setAlternatingRowColors(True)
+            self._list.currentRowChanged.connect(self._on_selection_changed)
+            layout.addWidget(self._list)
+
+            self._detail = QLabel("")
+            self._detail.setTextFormat(Qt.TextFormat.PlainText)
+            self._detail.setWordWrap(True)
+            self._detail.setStyleSheet("font-size: 11px;")
+            layout.addWidget(self._detail)
+
+            hint = QLabel("To change a group's servers or selections, connect the servers you want and "
+                          "use Save as Group… with the same name.")
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color: #888; font-size: 11px;")
+            layout.addWidget(hint)
+
+            btn_row = QHBoxLayout()
+            self._rename_btn = QPushButton("Rename")
+            self._rename_btn.clicked.connect(self._do_rename)
+            self._del_btn = QPushButton("Delete")
+            self._del_btn.setStyleSheet("color: #ef5350;")
+            self._del_btn.clicked.connect(self._do_delete)
+            btn_row.addWidget(self._rename_btn)
+            btn_row.addWidget(self._del_btn)
+            btn_row.addStretch()
+            close_btn = QPushButton("Close")
+            close_btn.clicked.connect(self.accept)
+            btn_row.addWidget(close_btn)
+            layout.addLayout(btn_row)
+
+            self._refresh_list()
+
+        def _refresh_list(self):
+            try:
+                self._groups = load_server_groups()
+            except ServerGroupsError as e:
+                self._groups = []
+                QMessageBox.critical(self, "Server Groups", str(e))
+            self._list.clear()
+            for g in self._groups:
+                self._list.addItem(f"{g['name']}  —  {len(g['members'])} server(s)")
+            self._on_selection_changed(self._list.currentRow())
+
+        def _on_selection_changed(self, row):
+            group = self._groups[row] if 0 <= row < len(self._groups) else None
+            self._rename_btn.setEnabled(group is not None)
+            self._del_btn.setEnabled(group is not None)
+            lines = []
+            if group:
+                profiles = {p.get("id"): p for p in _load_saved_servers()}
+                for m in group["members"]:
+                    profile = profiles.get(m["saved_server_id"])
+                    lines.append(f"{group_member_label(m, profile)}  —  {len(m['catalogs'])} catalog(s), "
+                                 f"{len(m['datastores'])} datastore(s)"
+                                 + ("" if profile else "  [saved server deleted]"))
+            self._detail.setText("\n".join(lines))
+
+        def _current_group(self):
+            row = self._list.currentRow()
+            return self._groups[row] if 0 <= row < len(self._groups) else None
+
+        def _do_rename(self):
+            group = self._current_group()
+            if not group:
+                return
+            name, ok = QInputDialog.getText(self, "Rename Group", "Group name:", text=group["name"])
+            if not ok or name.strip() == group["name"]:
+                return
+            try:
+                rename_server_group(group["id"], name)
+            except (ServerGroupsError, ServerGroupExistsError, ValueError, OSError) as e:
+                QMessageBox.warning(self, "Rename Group", str(e))
+            self._refresh_list()
+
+        def _do_delete(self):
+            group = self._current_group()
+            if not group:
+                return
+            reply = QMessageBox.question(
+                self, "Delete Group",
+                f"Delete the group '{group['name']}'?\nIts saved servers and current connections are kept.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                delete_server_group(group["id"])
+            except (ServerGroupsError, OSError) as e:
+                QMessageBox.warning(self, "Delete Group", str(e))
+            self._refresh_list()
+
     class WorkerThread(QThread):
         """Background worker thread for long-running operations."""
         finished = Signal(object)
@@ -2506,6 +3822,10 @@ def run_gui(build_only: bool = False):
             self._session = None
             self._connect_worker = None
             self._catalog_worker = None
+            self._selected_profile_id = None    # saved server last chosen in, or saved from, this dialog
+            self._connected_profile_id = None   # the one chosen when Connect was pressed
+            self._connected_with = None         # connection fields when Connect was pressed
+            self.group_message = ""             # what OK did to a server group, for the log
             self._pending_default_org = default_org
             self._auto_select_all_catalogs = auto_select_catalogs
             self._auto_select_all_datastores = auto_select_datastores
@@ -2644,6 +3964,31 @@ def run_gui(build_only: bool = False):
             ds_widget.setLayout(ds_container)
             sel_form.addRow("Datastore(s):", ds_widget)
 
+            # Server group row: applied on OK, with the selection above
+            group_row = QWidget()
+            group_inner = QHBoxLayout(group_row)
+            group_inner.setContentsMargins(0, 0, 0, 0)
+            self._group_combo = QComboBox()
+            self._group_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._group_combo.setToolTip(
+                "On OK, saves this instance with its tenant, catalogs and datastores in the group.\n"
+                "Connect a whole group at once from Server Groups in the main window.")
+            self._group_combo.addItem("-- No Group --", userData=None)
+            group_inner.addWidget(self._group_combo)
+            self._group_new_btn = QPushButton("New...")
+            self._group_new_btn.setMaximumHeight(26)
+            self._group_new_btn.setStyleSheet("font-size: 11px; padding: 2px 8px;")
+            self._group_new_btn.clicked.connect(self._new_group)
+            group_inner.addWidget(self._group_new_btn)
+            sel_form.addRow("Group:", group_row)
+            try:
+                for g in load_server_groups():
+                    self._group_combo.addItem(g["name"], userData=g["name"])
+            except ServerGroupsError as e:
+                for w in (self._group_combo, self._group_new_btn):
+                    w.setEnabled(False)
+                    w.setToolTip(str(e))
+
             main_layout.addLayout(sel_form)
 
             self._populate_dlg_saved_combo()
@@ -2738,9 +4083,87 @@ def run_gui(build_only: bool = False):
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 saved = dlg.get_saved_entry()
                 self._populate_dlg_saved_combo(select_id=saved.get("id"))
+                self._selected_profile_id = saved.get("id")
+
+        def _new_group(self):
+            name, ok = QInputDialog.getText(self, "New Group", "Group name:")
+            name = name.strip()
+            if not ok or not name:
+                return
+            for i in range(1, self._group_combo.count()):
+                if self._group_combo.itemData(i).strip().casefold() == name.casefold():
+                    self._group_combo.setCurrentIndex(i)
+                    return
+            self._group_combo.addItem(name, userData=name)
+            self._group_combo.setCurrentIndex(self._group_combo.count() - 1)
+
+        def _assign_group(self, session: dict) -> bool:
+            """Save the session in the chosen group, if any. False keeps the dialog open."""
+            name = self._group_combo.currentData()
+            if not name:
+                return True
+            if session["saved_server_id"] is None:
+                if self._connected_with != self._connection_fields():
+                    QMessageBox.warning(
+                        self, "Group", "The connection details were changed after connecting, so this "
+                        "instance cannot be added to a group. Restore them, or cancel and connect again.")
+                    return False
+                reply = QMessageBox.question(
+                    self, "Group", f"Only saved servers can be in a group. Save this connection now "
+                    f"and add it to '{name}'?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return False
+                self._save_dlg_connection()
+                session["saved_server_id"] = self._matching_profile_id()
+                if session["saved_server_id"] is None:
+                    self._status_label.setText("Not added to the group: the connection was not saved.")
+                    return False
+            profiles = _load_saved_servers()
+            members, unsaved = group_members_from_sessions([session], profiles)
+            try:
+                if unsaved:
+                    raise ServerGroupsError("The saved server no longer matches this connection.")
+                outcome = add_server_group_member(name, members[0], profiles)
+            except (ServerGroupsError, ServerGroupExistsError, OSError) as e:
+                QMessageBox.critical(self, "Group", f"The group was not saved:\n{e}")
+                return False
+            label = _session_label(session["server"], session["org"])
+            self.group_message = {
+                "created": f"Created group '{name}' with {label}",
+                "added": f"Added {label} to group '{name}'",
+                "updated": f"Updated {label} in group '{name}'",
+            }[outcome]
+            return True
+
+        def _connection_fields(self) -> dict:
+            use_token = self._token_check.isChecked()
+            return {
+                "server": normalize_host(self._server_input.text()).lower(),
+                "auth_type": "token" if use_token else "password",
+                "username": "" if use_token else self._username_input.text().strip(),
+                "token": self._token_input.text().strip() if use_token else "",
+            }
+
+        def _matching_profile_id(self) -> Optional[str]:
+            """The saved server this connection was made from or saved as, if it still matches."""
+            conn = self._connected_with
+            if conn is None or conn != self._connection_fields():
+                return None
+            profiles = {s.get("id"): s for s in _load_saved_servers()}
+            for pid in (self._selected_profile_id, self._connected_profile_id):
+                if not pid or pid not in profiles:
+                    continue
+                stored_token = _get_credential(pid) if conn["auth_type"] == "token" else ""
+                if profile_matches_connection(profiles[pid], conn, stored_token):
+                    return pid
+            return None
 
         def _on_dlg_saved_selected(self, index):
             if index <= 0:
+                self._selected_profile_id = None
                 self._pending_default_org = ""
                 self._auto_select_all_catalogs = False
                 self._auto_select_all_datastores = False
@@ -2751,6 +4174,7 @@ def run_gui(build_only: bool = False):
             entry = next((s for s in _load_saved_servers() if s.get("id") == server_id), None)
             if not entry:
                 return
+            self._selected_profile_id = server_id
             self._server_input.setText(entry.get("server", ""))
             self._skip_ssl.setChecked(entry.get("skip_ssl_verify", True))
             use_token = entry.get("auth_type") == "token"
@@ -2788,6 +4212,8 @@ def run_gui(build_only: bool = False):
                 auth_method = "credentials"
                 auth_args = {"username": username, "password": password}
 
+            self._connected_with = self._connection_fields()
+            self._connected_profile_id = self._selected_profile_id
             self._status_label.setText("Connecting...")
             self._connect_btn.setEnabled(False)
             self._progress.setVisible(True)
@@ -2962,8 +4388,12 @@ def run_gui(build_only: bool = False):
                 "client": self._client,
                 "catalogs": catalogs,
                 "datastores": datastores,
+                "saved_server_id": self._matching_profile_id(),
             }
-            self.accept()
+            if self._assign_group(self._session):
+                self.accept()
+            else:
+                self._session = None
 
         def get_session(self):
             return self._session
@@ -2975,6 +4405,8 @@ def run_gui(build_only: bool = False):
             event.accept()
 
     class MainWindow(QMainWindow):
+        usage_progress = Signal(int, int, str, int)   # done, total (0 = unknown), text, usage generation
+
         class DeleteWorker(QThread):
             """Deletes shadow VMs, running each VCD instance's sequential loop in parallel.
 
@@ -3062,6 +4494,9 @@ def run_gui(build_only: bool = False):
             self._sort_col = -1
             self._sort_asc = True
             self.vcd_sessions: list = []  # connected VCD instances for multi-VCD scans
+            self._usage_gen = 0           # bumped whenever active-usage counts are cleared
+            self._running_ops: Set[str] = set()   # "scan", "usage", "delete" while one runs
+            self._group_run: Optional[dict] = None  # set while a server group is connecting
 
             self.init_ui()
             self._refresh_sessions_ui()
@@ -3098,6 +4533,18 @@ def run_gui(build_only: bool = False):
                 "background-color: #2e7d32; color: white;"
             )
             self._add_instance_btn.clicked.connect(self._add_vcd_instance)
+            self._groups_btn = QPushButton("Server Groups")
+            self._groups_btn.setMinimumHeight(32)
+            self._groups_btn.setStyleSheet("font-size: 13px; padding: 4px 16px;")
+            self._groups_btn.setToolTip(
+                "Connect a saved group of servers at once, with their stored credentials and "
+                "saved catalog and datastore selections"
+            )
+            self._groups_menu = QMenu(self._groups_btn)
+            self._groups_menu.setToolTipsVisible(True)
+            self._groups_menu.aboutToShow.connect(self._populate_groups_menu)
+            self._groups_btn.setMenu(self._groups_menu)
+            instances_header.addWidget(self._groups_btn)
             instances_header.addWidget(self._add_instance_btn)
             instances_outer.addLayout(instances_header)
 
@@ -3117,6 +4564,27 @@ def run_gui(build_only: bool = False):
             self.scan_btn.setMinimumHeight(35)
             btn_layout.addWidget(self.scan_btn)
 
+            self.usage_btn = QPushButton("Scan for Active Usage")
+            self.usage_btn.clicked.connect(self.scan_active_usage_clicked)
+            self.usage_btn.setEnabled(False)
+            self.usage_btn.setMinimumHeight(35)
+            self._usage_active = False         # a usage scan is running (or stopping)
+            self._usage_shadows: list = []     # the shadows it was started for
+            self._usage_cancel = None          # its threading.Event
+            self._deploy_histories: dict = {}  # server -> DeployHistory of the current results
+            self.usage_progress.connect(self._on_usage_progress)
+            self.usage_btn.setToolTip(
+                "Counts the VMs in vApps and vApp templates that use each shadow's parent template "
+                "(informational only; it changes nothing and does not affect cleanup).\n"
+                "The count belongs to the template on that datastore, not to one shadow. vApps with "
+                "no template link in VCD cannot be attributed, and vApp-template consumers cannot be "
+                "confirmed, so counts can be low.\n"
+                "Also reads each VCD's audit log for how many vApps were created from the template and "
+                "when last, across the whole VCD, for as long as VCD keeps its events (often about 45 "
+                "days). VMs added from a template to an existing vApp are not counted."
+            )
+            btn_layout.addWidget(self.usage_btn)
+
             self.cleanup_btn = QPushButton("Cleanup Shadows")
             self.cleanup_btn.clicked.connect(self.cleanup_shadows)
             self.cleanup_btn.setEnabled(False)
@@ -3131,7 +4599,18 @@ def run_gui(build_only: bool = False):
 
             self.summary_label = QLabel("No scan performed yet.")
             self.summary_label.setStyleSheet("font-weight: bold; padding: 5px;")
-            results_layout.addWidget(self.summary_label)
+            summary_row = QHBoxLayout()
+            summary_row.addWidget(self.summary_label, 1)
+            summary_row.addWidget(QLabel("Count deploys in the last:"))
+            self.deploy_days_combo = QComboBox()
+            for days in DEPLOY_DAYS_CHOICES:
+                self.deploy_days_combo.addItem(f"{days} days", days)
+            self.deploy_days_combo.setCurrentIndex(DEPLOY_DAYS_CHOICES.index(DEPLOY_DAYS_DEFAULT))
+            self.deploy_days_combo.setToolTip(
+                "The period for the Deploys column. Changing it recounts at once, without another scan.")
+            self.deploy_days_combo.currentIndexChanged.connect(self._on_deploy_days_changed)
+            summary_row.addWidget(self.deploy_days_combo)
+            results_layout.addLayout(summary_row)
 
             # Filter button row
             filter_row = QHBoxLayout()
@@ -3225,6 +4704,8 @@ def run_gui(build_only: bool = False):
             for c in (COL_TEMPLATE, COL_CATALOG, COL_VMNAME, COL_DATASTORE, COL_VCD, COL_ORG):
                 header.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
             header.setSectionResizeMode(COL_MATCH, QHeaderView.ResizeMode.ResizeToContents)
+            for c in USAGE_COLUMNS:
+                header.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
 
             self._tree_model.itemChanged.connect(self._on_item_changed)
 
@@ -3396,10 +4877,12 @@ def run_gui(build_only: bool = False):
             if col in NUMERIC_COLUMNS:
                 def sort_key(row_items):
                     text = row_items[col].text() if row_items[col] else ""
-                    try:
-                        return int(text)
-                    except (ValueError, TypeError):
-                        return -1
+                    m = re.match(r"\d+", text)   # "5", "5+"; the not-assessed dash sorts lowest
+                    return int(m.group(0)) if m else -1
+            elif col == COL_LAST_DEPLOYED:
+                def sort_key(row_items):
+                    value = row_items[col].data(SORT_ROLE) if row_items[col] else None
+                    return -2.0 if value is None else value
             else:
                 def sort_key(row_items):
                     return row_items[col].text().lower() if row_items[col] else ""
@@ -3446,6 +4929,15 @@ def run_gui(build_only: bool = False):
                 path += ".csv"
 
             root_idx = self._tree_model.invisibleRootItem().index()
+            deploy_headers = [deploys_header(self._deploy_days()), "Last deployed", "Deploy log since"]
+
+            def csv_text(text: str) -> str:
+                return "" if text == NOT_ASSESSED else text
+
+            def log_since(shadow) -> str:
+                start = shadow.deploy_log_start_ms if shadow is not None else None
+                return "" if start is None else f"{_local_time(start):%Y-%m-%d}"
+
             rows_written = 0
             try:
                 with open(path, "w", newline="", encoding="utf-8") as f:
@@ -3453,12 +4945,12 @@ def run_gui(build_only: bool = False):
                     if include_shadows:
                         writer.writerow(
                             ["Parent Template", "VM Name", "Catalog", "Datastore",
-                             "VCD Instance", "Org"]
+                             "VCD Instance", "Org", "Active VMs", *deploy_headers]
                         )
                     else:
                         writer.writerow(
                             ["Parent Template", "Catalog", "Shadow VMs", "Datastore",
-                             "VCD Instance", "Org"]
+                             "VCD Instance", "Org", "Active VMs", *deploy_headers]
                         )
 
                     for group_row in range(self._tree_model.rowCount()):
@@ -3471,6 +4963,9 @@ def run_gui(build_only: bool = False):
                         datastore_name = self._tree_model.item(group_row, COL_DATASTORE).text()
                         vcd_name = self._tree_model.item(group_row, COL_VCD).text()
                         org_name = self._tree_model.item(group_row, COL_ORG).text()
+                        usage_text = self._tree_model.item(group_row, COL_USAGE).text()
+                        if usage_text == NOT_ASSESSED:
+                            usage_text = ""
 
                         if include_shadows:
                             for child_row in range(grp_chk.rowCount()):
@@ -3479,19 +4974,29 @@ def run_gui(build_only: bool = False):
                                 if shadow is not None:
                                     vm_name = shadow.name
                                     ds = shadow.datastore_name or datastore_name
+                                    child_usage = "" if shadow.active_usage_count is None \
+                                        else str(shadow.active_usage_count)
+                                    child_deploys = [csv_text(format_usage(shadow.deploy_count)),
+                                                     csv_text(format_last_deployed(shadow)),
+                                                     log_since(shadow)]
                                 else:
                                     tpl_item = grp_chk.child(child_row, COL_TEMPLATE)
                                     vm_name = tpl_item.text().strip() if tpl_item else ""
                                     ds = datastore_name
+                                    child_usage = ""
+                                    child_deploys = ["", "", ""]
                                 writer.writerow(
                                     [template_name, vm_name, catalog_name, ds,
-                                     vcd_name, org_name]
+                                     vcd_name, org_name, child_usage, *child_deploys]
                                 )
                                 rows_written += 1
                         else:
+                            group_shadows = self._group_shadows(grp_chk)
+                            assessed = next((s for s in group_shadows if s.deploy_count is not None), None)
                             writer.writerow(
                                 [template_name, catalog_name, vm_count, datastore_name,
-                                 vcd_name, org_name]
+                                 vcd_name, org_name, usage_text,
+                                 *(csv_text(t) for t in group_deploys(group_shadows)[:2]), log_since(assessed)]
                             )
                             rows_written += 1
             except Exception as e:
@@ -3642,15 +5147,21 @@ def run_gui(build_only: bool = False):
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 session = dlg.get_session()
                 if session:
-                    self.vcd_sessions.append(session)
-                    self._refresh_sessions_ui()
-                    self.scan_btn.setEnabled(True)
-                    self.log(
-                        f"Configured: {session['server']} / {session['org']} — "
-                        f"{len(session['catalogs'])} catalog(s), "
-                        f"{len(session['datastores'])} datastore(s)"
-                    )
-                    self.statusBar().showMessage("Ready to scan.")
+                    self._add_session(session)
+                    if dlg.group_message:
+                        self.log(dlg.group_message)
+
+        def _add_session(self, session: dict):
+            """Add a connected session to the list (Add VCD Instance and server groups)."""
+            self.vcd_sessions.append(session)
+            self._refresh_sessions_ui()
+            self.scan_btn.setEnabled(True)
+            self.log(
+                f"Configured: {session['server']} / {session['org']} — "
+                f"{len(session['catalogs'])} catalog(s), "
+                f"{len(session['datastores'])} datastore(s)"
+            )
+            self.statusBar().showMessage("Ready to scan.")
 
         def _remove_vcd_session(self, idx: int):
             if 0 <= idx < len(self.vcd_sessions):
@@ -3674,6 +5185,7 @@ def run_gui(build_only: bool = False):
                     self._tree_model.removeRow(group_row)
 
                 self.shadow_vms = [s for s in self.shadow_vms if s.vcd_server != server]
+                self._reset_usage()
                 self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
                 self._update_summary()
                 self._update_selected_count()
@@ -3718,6 +5230,164 @@ def run_gui(build_only: bool = False):
                     row_layout.addWidget(remove_btn)
                     layout.addWidget(row_widget)
 
+        # ---- server groups ----
+
+        def _op_started(self, op: str):
+            self._running_ops.add(op)
+            self._groups_btn.setEnabled(False)
+
+        def _op_finished(self, op: str):
+            self._running_ops.discard(op)
+            self._groups_btn.setEnabled(not self._running_ops and self._group_run is None)
+
+        def _populate_groups_menu(self):
+            """Rebuild the Server Groups menu from server_groups.json each time it opens."""
+            menu = self._groups_menu
+            menu.clear()
+            error = None
+            try:
+                groups = load_server_groups()
+            except ServerGroupsError as e:
+                groups, error = [], str(e)
+            if error:
+                menu.addAction("Server groups cannot be read…").triggered.connect(
+                    lambda checked=False, text=error: QMessageBox.critical(self, "Server Groups", text))
+            elif not groups:
+                menu.addAction("No saved groups").setEnabled(False)
+            for g in groups:
+                label = g["name"].replace("&", "&&")
+                action = menu.addAction(f"Connect “{label}” ({len(g['members'])} server(s))")
+                action.triggered.connect(lambda checked=False, grp=g: self._connect_group(grp))
+            menu.addSeparator()
+            save_action = menu.addAction("Save as Group…")
+            save_action.setEnabled(bool(self.vcd_sessions) and not error)
+            save_action.setToolTip("Save the connected servers and their catalog/datastore selections")
+            save_action.triggered.connect(lambda checked=False: self._save_as_group())
+            manage_action = menu.addAction("Manage Groups…")
+            manage_action.setEnabled(bool(groups))
+            manage_action.triggered.connect(lambda checked=False: ManageServerGroupsDialog(self).exec())
+
+        def _save_as_group(self):
+            if not self.vcd_sessions:
+                return
+            title = "Save as Group"
+            members, unsaved = group_members_from_sessions(self.vcd_sessions, _load_saved_servers())
+            if unsaved:
+                QMessageBox.warning(
+                    self, title,
+                    "These instances were not connected from a saved server, so a group could not log in "
+                    "to them:\n\n" + "\n".join(f"- {label}" for label in unsaved)
+                    + "\n\nSave each one as a server first: remove it here, add it again, and click "
+                      "Save Connection in the Add VCD Instance dialog before OK."
+                )
+                return
+            name, ok = QInputDialog.getText(
+                self, title, "Group name (an existing group's name updates that group):")
+            if not ok:
+                return
+            name = name.strip()
+            if not name:
+                QMessageBox.warning(self, title, "A group name is required.")
+                return
+            try:
+                existing = find_server_group(load_server_groups(), name)
+                if existing is not None:
+                    reply = QMessageBox.question(
+                        self, title,
+                        f"The group '{existing['name']}' already exists with {len(existing['members'])} "
+                        f"server(s).\nReplace it with the {len(members)} connected server(s) and their "
+                        f"current selections?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if reply != QMessageBox.StandardButton.Yes:
+                        return
+                save_server_group(name, members, overwrite=existing is not None)
+            except (ServerGroupsError, ServerGroupExistsError, OSError) as e:
+                self.log(f"Group not saved: {e}")
+                QMessageBox.critical(self, title, f"The group was not saved:\n{e}")
+                return
+            self.log(f"Saved group '{name}': {len(members)} server(s)")
+            self.statusBar().showMessage(f"Saved group '{name}'")
+
+        def _connect_group(self, group: dict):
+            if self._running_ops or self._group_run is not None:
+                return
+            sources = set()
+
+            def get_credential(server_id):
+                credential, source = _get_credential_with_source(server_id)
+                sources.add(source)
+                return credential
+
+            # Credentials are read here, on the main thread: a keyring may show its own prompt.
+            jobs = plan_group_connect(group, _load_saved_servers(), self.vcd_sessions, get_credential)
+            if "base64" in sources:
+                _gui_warn_base64_once(self)
+
+            run = {"name": group["name"], "cancel": threading.Event(), "results": None,
+                   "cleanup_enabled": self.cleanup_btn.isEnabled(),
+                   "usage_enabled": self.usage_btn.isEnabled()}
+            self._group_run = run
+            for w in (self.scan_btn, self.usage_btn, self.cleanup_btn, self._add_instance_btn,
+                      self._groups_btn, self._sessions_list_container):
+                w.setEnabled(False)
+            self.progress_bar.setVisible(True)
+            self.progress_bar.setRange(0, 0)
+            self.log(f"Connecting group '{group['name']}': {len(jobs)} server(s)...")
+            self.statusBar().showMessage(f"Connecting group '{group['name']}'...")
+
+            def work():
+                run["results"] = connect_server_group(jobs, run["cancel"])
+                return run["results"]
+
+            self.group_worker = WorkerThread(work)
+            self.group_worker.finished.connect(self._on_group_finished)
+            self.group_worker.error.connect(self._on_group_error)
+            self.group_worker.start()
+
+        def _end_group_run(self):
+            """Return every control to the state it should have now that the connect is over."""
+            run, self._group_run = self._group_run, None
+            self.progress_bar.setVisible(False)
+            self._add_instance_btn.setEnabled(True)
+            self._sessions_list_container.setEnabled(True)
+            self._groups_btn.setEnabled(not self._running_ops)
+            # Results can't change during a connect, so these two go back to what they were.
+            self.cleanup_btn.setEnabled(run["cleanup_enabled"])
+            self.usage_btn.setEnabled(run["usage_enabled"])
+            self.scan_btn.setEnabled(bool(self.vcd_sessions))
+            return run
+
+        def _on_group_error(self, message: str):
+            if self._group_run is None:     # the window was closed meanwhile
+                return
+            name = self._end_group_run()["name"]
+            self.log(f"Group '{name}' failed to connect: {message}")
+            self.statusBar().showMessage("Group connect failed")
+            QMessageBox.critical(self, "Server Group", f"Failed to connect group '{name}':\n{message}")
+
+        def _on_group_finished(self, results: list):
+            if self._group_run is None:     # the window was closed; closeEvent logged the sessions out
+                return
+            name = self._end_group_run()["name"]
+            for r in results:
+                if r.status == GROUP_CONNECTED:
+                    self._add_session(r.session)
+                elif r.status == GROUP_SKIPPED:
+                    self.log(f"Skipped: {r.label} — {r.message}")
+                else:
+                    self.log(f"Not connected: {r.label} — {r.message}")
+                for text in r.missing + r.notes:
+                    self.log(f"    {r.label}: {text}")
+            connected = sum(r.status == GROUP_CONNECTED for r in results)
+            text = f"Group '{name}': {connected} of {len(results)} server(s) connected"
+            self.log(text)
+            self.statusBar().showMessage(text + (". Ready to scan." if self.vcd_sessions else ""))
+            summary = format_group_summary(name, results)
+            if summary:
+                QMessageBox.warning(self, "Server Group", summary)
+
         # ---- scan ----
 
         def scan_shadow_vms(self):
@@ -3739,18 +5409,22 @@ def run_gui(build_only: bool = False):
             self.statusBar().showMessage("Scanning...")
             self.scan_btn.setEnabled(False)
             self.cleanup_btn.setEnabled(False)
+            self._reset_usage()
             self.progress_bar.setVisible(True)
             self.progress_bar.setRange(0, 0)
 
+            self._op_started("scan")
             self.scan_worker = WorkerThread(scan_sessions, all_sessions)
             self.scan_worker.finished.connect(self._on_scan_finished)
             self.scan_worker.error.connect(self._on_scan_error)
             self.scan_worker.start()
 
         def _on_scan_error(self, error_message: str):
+            self._op_finished("scan")
             self.progress_bar.setVisible(False)
             self.scan_btn.setEnabled(True)
             self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
+            self.usage_btn.setEnabled(len(self.shadow_vms) > 0)
             self.log(f"Scan failed: {error_message}")
             self.statusBar().showMessage("Scan failed")
             QMessageBox.critical(
@@ -3758,11 +5432,13 @@ def run_gui(build_only: bool = False):
             )
 
         def _on_scan_finished(self, scan_result):
+            self._op_finished("scan")
             if isinstance(scan_result, ScanResult):
                 shadow_vms = scan_result.shadows
             else:  # a plain list of ShadowVM
                 shadow_vms, scan_result = list(scan_result), ScanResult(shadows=list(scan_result))
             self.shadow_vms = shadow_vms
+            self._invalidate_usage()
 
             # Clear filters, sort state, and rebuild model
             self._active_filters.clear()
@@ -3843,8 +5519,14 @@ def run_gui(build_only: bool = False):
                 grp_match.setEditable(False)
                 grp_match.setData(True, IS_GROUP_ROLE)
 
+                grp_usage = QStandardItem(format_group_usage(group_shadows))
+                grp_usage.setEditable(False)
+                grp_usage.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                grp_usage.setData(True, IS_GROUP_ROLE)
+
                 self._tree_model.appendRow(
-                    [grp_chk, grp_tpl, grp_cat, grp_vm, grp_ds, grp_vcd, grp_org, grp_match]
+                    [grp_chk, grp_tpl, grp_cat, grp_vm, grp_ds, grp_vcd, grp_org, grp_match, grp_usage,
+                     *self._deploy_items()]
                 )
 
                 # Child rows: VM name (indented) in COL_TEMPLATE; VCD/Org blank (implied by group)
@@ -3891,12 +5573,18 @@ def run_gui(build_only: bool = False):
                         match_item.setForeground(QColor(255, 167, 38))
                         tpl_item.setToolTip("Weak match (name/substring only): not selected by bulk select")
 
+                    usage_item = QStandardItem(format_usage(shadow.active_usage_count))
+                    usage_item.setEditable(False)
+                    usage_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
                     grp_chk.appendRow(
-                        [chk_item, tpl_item, cat_item, vm_item, ds_item, vcd_item, org_item, match_item]
+                        [chk_item, tpl_item, cat_item, vm_item, ds_item, vcd_item, org_item, match_item,
+                         usage_item, *self._deploy_items()]
                     )
 
             self._tree_model.setHorizontalHeaderLabels(COLUMN_HEADERS)
             self._tree_model.blockSignals(False)
+            self._refresh_usage_cells()
 
             # Collapse all groups by default
             self.results_table.collapseAll()
@@ -3909,6 +5597,7 @@ def run_gui(build_only: bool = False):
             self.progress_bar.setVisible(False)
             self.scan_btn.setEnabled(True)
             self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
+            self.usage_btn.setEnabled(len(self.shadow_vms) > 0)
             self.results_table.header().set_check_state(Qt.CheckState.Unchecked)
             state = "complete" if scan_result.complete else "INCOMPLETE"
             self.statusBar().showMessage(f"Scan {state}: {len(self.shadow_vms)} Shadow VMs found")
@@ -3927,6 +5616,235 @@ def run_gui(build_only: bool = False):
                     self, "Scan Incomplete",
                     "Some queries failed, so these results are partial:\n\n"
                     + "\n".join(format_error(e) for e in scan_result.errors[:10])
+                )
+
+        # ---- active usage ----
+
+        @staticmethod
+        def _deploy_items() -> list:
+            """Empty Deploys and Last deployed cells; _refresh_usage_cells() fills them."""
+            items = [QStandardItem(NOT_ASSESSED), QStandardItem(NOT_ASSESSED)]
+            for item in items:
+                item.setEditable(False)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            return items
+
+        @staticmethod
+        def _group_shadows(group_item: QStandardItem) -> list:
+            cells = [group_item.child(r, COL_CATALOG) for r in range(group_item.rowCount())]
+            shadows = [cell.data(SHADOW_VM_ROLE) for cell in cells if cell]
+            return [s for s in shadows if s is not None]
+
+        def _refresh_usage_cells(self):
+            """Rewrite the usage columns from the shadows' values (group rows: per template)."""
+            model = self._tree_model
+            model.blockSignals(True)
+            for group_row in range(model.rowCount()):
+                group_item = model.item(group_row, 0)
+                if group_item is None:
+                    continue
+                shadows = []
+                for child_row in range(group_item.rowCount()):
+                    cat_cell = group_item.child(child_row, COL_CATALOG)
+                    shadow = cat_cell.data(SHADOW_VM_ROLE) if cat_cell else None
+                    usage_cell = group_item.child(child_row, COL_USAGE)
+                    if shadow is None or usage_cell is None:
+                        continue
+                    shadows.append(shadow)
+                    usage_cell.setText(format_usage(shadow.active_usage_count))
+                    usage_cell.setToolTip(self._usage_tooltip(shadow))
+                    for col, text in ((COL_DEPLOYS, format_usage(shadow.deploy_count)),
+                                      (COL_LAST_DEPLOYED, format_last_deployed(shadow))):
+                        group_item.child(child_row, col).setText(text)
+                        group_item.child(child_row, col).setToolTip(self._deploy_tooltip(shadow))
+                grp_cell = model.item(group_row, COL_USAGE)
+                if grp_cell is not None:
+                    grp_cell.setText(format_group_usage(shadows))
+                    grp_cell.setToolTip(
+                        "VMs in vApps and vApp templates using this template's shadows on this datastore"
+                        if any(s.active_usage_count is not None for s in shadows) else "")
+                deploys, last, sort_value = group_deploys(shadows)
+                assessed = next((s for s in shadows if s.deploy_count is not None), None)
+                for col, text in ((COL_DEPLOYS, deploys), (COL_LAST_DEPLOYED, last)):
+                    model.item(group_row, col).setText(text)
+                    model.item(group_row, col).setToolTip(self._deploy_tooltip(assessed, group=True))
+                model.item(group_row, COL_LAST_DEPLOYED).setData(sort_value, SORT_ROLE)
+            model.blockSignals(False)
+            self._refresh_deploy_header()
+            self.results_table.viewport().update()
+
+        def _deploy_days(self) -> int:
+            return self.deploy_days_combo.currentData()
+
+        def _refresh_deploy_header(self):
+            days = self._deploy_days()
+            tip = (f"vApps created from the parent template in the last {days} days, anywhere in its VCD "
+                   f"(not only this datastore), from the VCD audit log")
+            tip = "\n".join([tip] + deploy_coverage_notes(self._deploy_histories, days))
+            item = self._tree_model.horizontalHeaderItem(COL_DEPLOYS)
+            item.setText(deploys_header(days))
+            item.setToolTip(tip)
+
+        @staticmethod
+        def _deploy_tooltip(shadow: Optional[ShadowVM], group: bool = False) -> str:
+            if shadow is None or shadow.deploy_count is None:
+                return "Not assessed"
+            if group:
+                tip = f"Deployments from this template in the last {shadow.deploy_days} days"
+            else:
+                tip = (f"{shadow.deploy_count} vApp(s) created from this shadow's parent template in the last "
+                       f"{shadow.deploy_days} days")
+            tip += f", anywhere in {shadow.vcd_server} (not only this datastore)"
+            if shadow.last_deployed_ms is not None:
+                tip += f"\nLast deployed: {_local_time(shadow.last_deployed_ms):%Y-%m-%d %H:%M}"
+            if shadow.deploy_log_start_ms is None:
+                return tip + "\nThe audit log holds no vApp creation events; how far back it goes is unknown."
+            if shadow.last_deployed_ms is None:
+                tip += "\nNo deployment in the audit log; an earlier one is possible."
+            tip += (f"\nThe audit log goes back {_days_text(shadow.deploy_log_days)}, to "
+                    f"{_local_time(shadow.deploy_log_start_ms):%Y-%m-%d}.")
+            if shadow.deploy_log_days < shadow.deploy_days:
+                tip += f" The count covers only that period, not {shadow.deploy_days} days."
+            return tip
+
+        def _on_deploy_days_changed(self, _index: int):
+            """Recount for the new period from the histories already read; no request is sent."""
+            days = self._deploy_days()
+            apply_deploy_history(self.shadow_vms, self._deploy_histories, days)
+            self._refresh_usage_cells()
+            if self._sort_col == COL_DEPLOYS:
+                self._sort_groups()
+            for note in deploy_coverage_notes(self._deploy_histories, days):
+                self.log(f"Note: {note}")
+
+        @staticmethod
+        def _usage_tooltip(shadow: ShadowVM) -> str:
+            if shadow.active_usage_count is None:
+                return "Not assessed"
+            tip = (f"{shadow.active_usage_count} VM(s) use this shadow's parent template on this "
+                   f"datastore (shared by all of the template's shadows here)")
+            if shadow.usage_consumers:
+                tip += "\n" + "\n".join(shadow.usage_consumers)
+                more = shadow.active_usage_count - len(shadow.usage_consumers)
+                if more > 0:
+                    tip += f"\n... and {more} more"
+            return tip
+
+        def _invalidate_usage(self):
+            """Drop the histories, and stop a running usage scan: its results will be discarded."""
+            self._usage_gen += 1
+            self._deploy_histories = {}
+            if self._usage_cancel is not None:
+                self._usage_cancel.set()
+
+        def _reset_usage(self):
+            """Clear every usage value, disable the button and invalidate a running scan."""
+            self._invalidate_usage()
+            clear_usage(self.shadow_vms)
+            self.usage_btn.setEnabled(False)
+            self._refresh_usage_cells()
+
+        def scan_active_usage_clicked(self):
+            if not self.shadow_vms or not self.vcd_sessions:
+                return
+            if self._usage_active:      # a discarded scan is still finishing its last request
+                self.statusBar().showMessage("The previous usage scan is still stopping; try again in a moment")
+                return
+            import threading
+            shadows = list(self.shadow_vms)
+            gen = self._usage_gen
+            self._usage_active = True
+            self._usage_shadows = shadows
+            self._usage_cancel = threading.Event()
+            self._deploy_histories = {}
+            self.log(f"Scanning active usage and deployment history for {len(shadows)} Shadow VM(s)...")
+            self.statusBar().showMessage("Scanning active usage...")
+            self.usage_btn.setEnabled(False)
+            self.scan_btn.setEnabled(False)
+            self.cleanup_btn.setEnabled(False)
+            self.progress_bar.setVisible(True)
+            self.progress_bar.setRange(0, 0)
+            self._op_started("usage")
+            self.usage_worker = WorkerThread(scan_usage_sessions, list(self.vcd_sessions), shadows)
+            self.usage_worker.finished.connect(lambda result, g=gen: self._on_usage_finished(result, g))
+            self.usage_worker.error.connect(lambda message, g=gen: self._on_usage_error(message, g))
+            self.usage_worker.kwargs.update(
+                cancel=self._usage_cancel,
+                on_progress=lambda done, total, text, g=gen: self.usage_progress.emit(done, total, text, g))
+            self.usage_worker.start()
+
+        def _on_usage_progress(self, done: int, total: int, text: str, gen: int):
+            if gen != self._usage_gen:
+                return
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(done)
+            self.statusBar().showMessage(text)
+
+        def _restore_buttons_after_usage(self, current: bool):
+            """current=False: the scan was discarded, so leave a newer scan or delete alone."""
+            self._op_finished("usage")
+            self._usage_active = False
+            self._usage_shadows = []
+            for attr in ("scan_worker", "delete_worker"):
+                worker = getattr(self, attr, None)
+                if worker is not None and worker.isRunning():
+                    return
+            self.progress_bar.setVisible(False)
+            self.scan_btn.setEnabled(bool(self.vcd_sessions))
+            self.cleanup_btn.setEnabled(len(self.shadow_vms) > 0)
+            if current:
+                self.usage_btn.setEnabled(len(self.shadow_vms) > 0)
+
+        def _discard_usage(self):
+            """A usage scan ended after a reset: clear what it wrote and show nothing of it."""
+            clear_usage(self._usage_shadows)
+            self._refresh_usage_cells()
+            self._restore_buttons_after_usage(False)
+
+        def _on_usage_error(self, message: str, gen: int):
+            if gen != self._usage_gen:
+                self._discard_usage()
+                self.log(f"Discarded usage scan failed: {message}")
+                return
+            clear_usage(self.shadow_vms)
+            self._refresh_usage_cells()
+            self._restore_buttons_after_usage(True)
+            self.log(f"Active usage scan failed: {message}")
+            self.statusBar().showMessage("Active usage scan failed")
+            QMessageBox.critical(self, "Active Usage Error", f"Failed to scan active usage:\n{message}")
+
+        def _on_usage_finished(self, result, gen: int):
+            if gen != self._usage_gen:   # shadows were re-scanned, deleted or removed meanwhile
+                self._discard_usage()
+                self.statusBar().showMessage("Active usage results discarded: the results changed")
+                return
+            days = self._deploy_days()
+            self._deploy_histories = result.deploy_histories
+            deploys_assessed = apply_deploy_history(self.shadow_vms, self._deploy_histories, days)
+            self._refresh_usage_cells()
+            if self._sort_col in USAGE_COLUMNS:
+                self._sort_groups()
+            self._restore_buttons_after_usage(True)
+            state = "complete" if result.complete else "INCOMPLETE"
+            self.statusBar().showMessage(
+                f"Active usage scan {state}: {result.assessed} of {len(self.shadow_vms)} assessed")
+            self.log(f"Active usage scan {state}: {result.assessed} of {len(self.shadow_vms)} "
+                     f"Shadow VM(s) assessed; deployment history for {deploys_assessed}")
+            for server, h in sorted(self._deploy_histories.items()):
+                if h.log_start_ms is not None:
+                    self.log(f"Deployment history of {server}: {h.deployments} deployment(s) from vApp templates "
+                             f"in {_days_text(h.log_days)}, since {_local_time(h.log_start_ms):%Y-%m-%d}")
+            for note in deploy_coverage_notes(self._deploy_histories, days):
+                self.log(f"Note: {note}")
+            for w in result.warnings:
+                self.log(f"Warning: {w}")
+            for e in result.errors:
+                self.log(f"Error: {format_error(e)}")
+            if not result.complete:
+                QMessageBox.warning(
+                    self, "Active Usage Incomplete",
+                    "Some queries failed; shadows that could not be assessed show a dash:\n\n"
+                    + "\n".join(format_error(e) for e in result.errors[:10])
                 )
 
         # ---- cleanup ----
@@ -4001,6 +5919,7 @@ def run_gui(build_only: bool = False):
             self.statusBar().showMessage("Deleting Shadow VMs...")
             self.cleanup_btn.setEnabled(False)
             self.scan_btn.setEnabled(False)
+            self._reset_usage()
             self.progress_bar.setVisible(True)
             self.progress_bar.setRange(0, len(selected_shadow_vms))
             self.progress_bar.setValue(0)
@@ -4008,6 +5927,7 @@ def run_gui(build_only: bool = False):
             # Run deletion on a background thread (it sleeps between deletes) so the
             # UI stays responsive instead of showing the macOS spinning beachball.
             self._deleted_shadow_ids = set()
+            self._op_started("delete")
             self.delete_worker = self.DeleteWorker(
                 self, list(self.vcd_sessions), selected_shadow_vms
             )
@@ -4034,6 +5954,7 @@ def run_gui(build_only: bool = False):
                 self.log(f"Failed: {shadow.name} - {result.message}")
 
         def _on_delete_finished(self, summary: dict):
+            self._op_finished("delete")
             deleted_shadows = self._deleted_shadow_ids
 
             # Remove deleted child rows from tree model; remove empty group rows
@@ -4059,6 +5980,7 @@ def run_gui(build_only: bool = False):
             self._tree_model.blockSignals(False)
 
             self.shadow_vms = [s for s in self.shadow_vms if id(s) not in deleted_shadows]
+            self._reset_usage()
 
             self.progress_bar.setVisible(False)
             self.scan_btn.setEnabled(True)
@@ -4082,12 +6004,19 @@ def run_gui(build_only: bool = False):
             QMessageBox.information(self, "Deletion Complete", body)
 
         def closeEvent(self, event):
+            self._invalidate_usage()    # a running usage scan starts no further requests
             # Wait for any running background worker so the app doesn't crash with
             # "QThread: Destroyed while thread is still running".
-            for attr in ("scan_worker", "delete_worker"):
+            run, self._group_run = self._group_run, None
+            if run is not None:
+                run["cancel"].set()     # members stop at their next step
+            for attr in ("scan_worker", "usage_worker", "delete_worker", "group_worker"):
                 worker = getattr(self, attr, None)
                 if worker is not None and worker.isRunning():
                     worker.wait()
+            for r in (run["results"] or []) if run is not None else []:
+                if r.session:           # connected, but not handed to the window yet
+                    r.session["client"].disconnect()
             for session in self.vcd_sessions:
                 try:
                     session["client"].disconnect()
@@ -4097,7 +6026,8 @@ def run_gui(build_only: bool = False):
 
     if build_only:
         return {"MainWindow": MainWindow, "VCDInstanceDialog": VCDInstanceDialog,
-                "WorkerThread": WorkerThread, "EditSavedServerDialog": EditSavedServerDialog}
+                "WorkerThread": WorkerThread, "EditSavedServerDialog": EditSavedServerDialog,
+                "ManageServerGroupsDialog": ManageServerGroupsDialog}
 
     # Run the application
     app = QApplication(sys.argv)
@@ -4211,6 +6141,17 @@ deleted); 5 delete refused (no terminal); 7 some deletes failed or were skipped.
     parser.add_argument("--include-weak", action="store_true",
                         help="Also delete weak matches (found only by name or substring). By default only "
                              "exact matches (parent template reference) are deleted.")
+    parser.add_argument("--check-usage", action="store_true",
+                        help="Also count the VMs in vApps and vApp templates that use each shadow's parent "
+                             "template (informational; deletes are unaffected). The count is per parent "
+                             "template on the datastore; vApps with no template link cannot be attributed. "
+                             "Also shows how many vApps were created from the template in the last "
+                             "--usage-days days, and when last, across the whole VCD, from its audit log. "
+                             "A failed usage query exits 4 like an incomplete scan.")
+    parser.add_argument("--usage-days", type=_usage_days, default=DEPLOY_DAYS_DEFAULT, metavar="N",
+                        help=f"With --check-usage: count deployments in the last N days (1-"
+                             f"{DEPLOY_MAX_LOOKBACK_DAYS}, default {DEPLOY_DAYS_DEFAULT}). VCD keeps audit "
+                             f"events for a limited time (often about 45 days); a shorter log is reported.")
     parser.add_argument("--json", action="store_true",
                         help="Print results as JSON on stdout (progress goes to stderr); for scripts and AI agents")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug output during the scan")
